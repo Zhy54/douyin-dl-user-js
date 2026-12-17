@@ -2,8 +2,10 @@ import { render } from "preact"
 import { Config } from "../core/Config"
 import { Downloader } from "../core/download/Downloader"
 import { DownloadHistory } from "../core/download/DownloadHistory"
-import { archiveWriteError, type ArchiveBatch } from "../core/download/BatchArchive"
+import { ArchiveSettingsUnavailable, archiveWriteError, batchDestination, type ArchiveBatch } from "../core/download/BatchArchive"
+import { backupArchiveAfterBatch } from "../core/download/ArchiveBackup"
 import { validWorkId, type ArchiveMedia } from "../core/download/ArchiveHistory"
+import { ArchivePathError } from "../core/download/ArchivePathTemplate"
 import { Modal } from "../ui/modals/Modal"
 import { createToast } from "../utils/dom"
 import { formatDate, runInContext } from "../utils/format"
@@ -368,7 +370,38 @@ export class MediaHandler {
   }
 
   async _download_current_media_logic() {
-    return this._download_media_logic(this.current_media, { toastTarget: document.querySelector(".dy-dl-video-btn"), alertOnFail: true, addHistory: true })
+    const media = this.current_media
+    const toastTarget = document.querySelector<HTMLElement>(".dy-dl-video-btn")
+    if (!media) return this._download_media_logic(media, { toastTarget })
+
+    const destination = await batchDestination.batch(false).catch((error: unknown) => {
+      if (error instanceof ArchiveSettingsUnavailable) {
+        return confirm(error.message + "是否仅对本次使用原下载方式？") ? undefined : false
+      }
+      alert(error instanceof Error ? error.message : archiveWriteError(error))
+      return false
+    })
+    if (destination === false) return
+    if (!destination) return this._download_media_logic(media, { toastTarget })
+
+    let archive: ArchiveBatch
+    try {
+      archive = await destination.forMedia(media)
+    } catch (error) {
+      alert(error instanceof ArchivePathError ? error.message : "无法打开或建立保存子目录。" + archiveWriteError(error))
+      return
+    }
+
+    const toast = createToast(toastTarget, 5000)
+    const result = await this._download_media_logic(media, { toast, archive, alertOnFail: false })
+    const backupMessage = await backupArchiveAfterBatch()
+    if (result.ok) {
+      if (backupMessage) toast.update("已核验本地文件。" + backupMessage)
+    } else {
+      toast.update(result.message || "本地保存失败")
+      alert([result.message || "本地保存失败", backupMessage].filter(Boolean).join("\n"))
+    }
+    return result
   }
 
   // 下载封面

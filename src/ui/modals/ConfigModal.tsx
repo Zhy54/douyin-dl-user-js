@@ -627,7 +627,7 @@ const ArchiveDestinationTab = () => {
   return (
     <div>
       <fieldset className={c.fieldset}>
-        <legend className={c.legend}>作者主页批量下载</legend>
+        <legend className={c.legend}>单条与批量下载</legend>
         <label>
           <input type="checkbox" checked={draft.enabled} disabled={busy} onChange={(event) => setDraft({ ...draft, enabled: event.currentTarget.checked })} />
           启用本地保存目录
@@ -690,7 +690,7 @@ const ArchiveDestinationTab = () => {
         onClick={() =>
           void run(async () => {
             await batchDestination.save(draft)
-            return "目录设置已保存，后续批次自动使用。"
+            return "目录设置已保存，单条下载和作者页批量下载都会使用。"
           })
         }
       >
@@ -815,7 +815,7 @@ const ArchiveHistoryControls = () => {
             onClick={() =>
               void run(async () => {
                 setBackupName(await chooseArchiveBackup())
-                return "已保存备份。本地批次结束或暂停后会更新此文件。"
+                return "已保存备份。单条归档结束、批次结束或暂停后会更新此文件。"
               }, "无法保存备份，请选择可写的新文件或之前的本脚本备份。")
             }
           >

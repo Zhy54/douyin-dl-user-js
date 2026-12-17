@@ -3,13 +3,14 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { ArchiveHistory, parseArchiveJSON, type ArchiveRecord } from "../../../src/core/download/ArchiveHistory"
-import { ArchiveBatch, BatchDestination, DIRECTORY_PERMISSION_ERROR } from "../../../src/core/download/BatchArchive"
+import { ArchiveBatch, batchDestination, BatchDestination, DIRECTORY_PERMISSION_ERROR } from "../../../src/core/download/BatchArchive"
 import { Downloader } from "../../../src/core/download/Downloader"
 import { Config } from "../../../src/core/Config"
 import { MediaHandler } from "../../../src/handlers/MediaHandler"
 import { archivePath } from "../../../src/core/download/ArchivePathTemplate"
 import { ProfileDownloadState } from "../../../src/core/download/ProfileDownloadState"
 import { ProfileDownloadManager } from "../../../src/handlers/profile/ProfileDownloadManager"
+import * as dom from "../../../src/utils/dom"
 
 const directoryId = "00000000-0000-4000-a000-000000000001"
 const image = { workId: "1", kind: "image", index: 1 } as const
@@ -192,7 +193,44 @@ describe("batch archive", () => {
     expect(confirm).toHaveBeenCalledTimes(2)
   })
 
-  it("saves a mixed album to a single directory and fetches only the missing item on retry", async () => {
+  it("uses the original single-download mode when disabled and stops if the archive directory loses permission", async () => {
+    vi.stubGlobal("document", { querySelector: () => null })
+    const alert = vi.fn()
+    vi.stubGlobal("alert", alert)
+    const destination = new BatchDestination(history)
+    vi.spyOn(batchDestination, "batch").mockImplementation((force) => destination.batch(force))
+    const handler = new MediaHandler(new Downloader())
+    handler.current_media = { awemeId: "1" } as typeof handler.current_media
+    const download = vi.spyOn(handler, "_download_media_logic").mockResolvedValue({ ok: true })
+
+    await handler._download_current_media_logic()
+    expect(download).toHaveBeenCalledExactlyOnceWith(handler.current_media, { toastTarget: null })
+
+    picker.mockResolvedValueOnce(root)
+    await destination.save({ root: await destination.chooseRoot(), template: "", enabled: true })
+    queryPermission.mockResolvedValue("denied")
+    download.mockClear()
+    await handler._download_current_media_logic()
+    expect(download).not.toHaveBeenCalled()
+    expect(alert).toHaveBeenCalledWith(expect.stringContaining(DIRECTORY_PERMISSION_ERROR))
+  })
+
+  it("archives a single download and only fetches missing parts in a later author batch", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
+    vi.stubGlobal("window", { showDirectoryPicker: picker, addEventListener() {} })
+    vi.stubGlobal("document", { querySelector: () => null })
+    const alert = vi.fn()
+    vi.stubGlobal("alert", alert)
+    vi.spyOn(dom, "createToast").mockReturnValue({ update: vi.fn(), close: vi.fn() })
+    vi.stubGlobal("localStorage", { getItem: () => null, setItem: vi.fn() })
+    vi.spyOn(ProfileDownloadState, "migrateLegacyStorage").mockResolvedValue()
+    vi.spyOn(ProfileDownloadState, "pruneOldStates").mockResolvedValue()
+    vi.spyOn(ProfileDownloadState, "save").mockResolvedValue()
+    const destination = new BatchDestination(history)
+    picker.mockResolvedValueOnce(root)
+    await destination.save({ root: await destination.chooseRoot(), template: "artists/${uid}", enabled: true })
+    vi.spyOn(batchDestination, "batch").mockImplementation((force) => destination.batch(force))
+
     const downloader = new Downloader()
     const anchor = vi.spyOn(downloader, "download_blob")
     const handler = new MediaHandler(downloader)
@@ -208,20 +246,38 @@ describe("batch archive", () => {
       return url === IMAGE_URL ? new Response(new Blob(["image"], { type: "image/png" })) : new Response(new Blob(["video"], { type: "video/mp4" }))
     })
     vi.stubGlobal("fetch", fetcher)
-    const work = { awemeId: "1", images: [{ urlList: [IMAGE_URL] }, { video: { playApi: VIDEO_URL } }] }
-    const options = { addHistory: false, alertOnFail: false, toast: { update: () => {} } }
+    const work = { awemeId: "1", authorInfo: { uid: "10" }, images: [{ urlList: [IMAGE_URL] }, { video: { playApi: VIDEO_URL } }] }
+    const subfolder = join(folder, "artists", "10")
+    handler.current_media = work as typeof handler.current_media
     try {
-      const partial = await handler._download_media_logic(work, { ...options, archive: batch() })
-      expect(partial).toMatchObject({ ok: false, message: expect.stringContaining("1/2") })
+      await handler.download_current_media()
+      expect(alert).toHaveBeenCalledWith(expect.stringContaining("1/2"))
       expect(records).toEqual([expect.objectContaining(image)])
-      expect(await readdir(folder)).toEqual(["sample_1.png"])
+      expect(await readdir(subfolder)).toEqual(["sample_1.png"])
+
+      const service = {
+        isProfilePage: () => true,
+        getProfileContext: () => ({ profileKey: "fixture" }),
+        feedMediaCache: new Map([[work.awemeId, { ...work }]]),
+      }
+      const manager = new ProfileDownloadManager({ mediaHandler: handler, dataService: service as never })
+      manager.jobState = ProfileDownloadState.create_default(service.getProfileContext())
+      manager.selectedIds.add(work.awemeId)
       failVideo = false
       fetcher.mockClear()
-      expect(await handler._download_media_logic(work, { ...options, archive: batch() })).toEqual({ ok: true })
+      await manager.startJob()
       expect(fetcher.mock.calls).toEqual([[VIDEO_URL]])
       expect(records[1]).toMatchObject(video)
-      expect(await readFile(join(folder, "sample_2.mp4"), "utf8")).toBe("video")
+      expect(await readFile(join(subfolder, "sample_2.mp4"), "utf8")).toBe("video")
+      expect(manager.jobState.downloadedIds).toEqual([work.awemeId])
+
+      fetcher.mockClear()
+      await manager.startJob()
+      expect(fetcher).not.toHaveBeenCalled()
+      expect(records).toHaveLength(2)
+      expect((await readdir(subfolder)).sort()).toEqual(["sample_1.png", "sample_2.mp4"])
       expect(anchor).not.toHaveBeenCalled()
+      expect(picker).toHaveBeenCalledTimes(1)
     } finally {
       features.using_downloader = previous
     }
