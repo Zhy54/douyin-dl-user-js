@@ -1,25 +1,25 @@
 #!/usr/bin/env node
 import * as esbuild from "esbuild"
-import { readFileSync } from "fs"
 
 const args = process.argv.slice(2)
 const isWatch = args.includes("--watch")
 const isMinify = args.includes("--minify")
 
-const pkg = JSON.parse(readFileSync("./package.json", "utf-8"))
+const forkVersion = "1.5.15.6"
+const forkUpdateUrl = "https://github.com/Zhy54/douyin-dl-user-js/releases/latest/download/douyin-local-archive.user.js"
 
 const USERSCRIPT_HEADER = `// ==UserScript==
-// @name            抖音下载
-// @namespace       https://github.com/zhzLuke96/douyin-dl-user-js
-// @version         ${pkg.version}
-// @description     为web版抖音增加下载按钮
+// @name            抖音下载（本地归档测试版）
+// @namespace       https://github.com/Zhy54/douyin-dl-user-js
+// @version         ${forkVersion}
+// @description     抖音下载个人 fork 的本地归档测试版本
 // @author          zhzluke96
 // @match           https://*.douyin.com/*
 // @icon            https://www.google.com/s2/favicons?sz=64&domain=douyin.com
 // @license         MIT
-// @supportURL      https://github.com/zhzLuke96/douyin-dl-user-js/issues
-// @downloadURL     https://github.com/zhzLuke96/douyin-dl-user-js/releases/latest/download/dy-dl.user.js
-// @updateURL       https://github.com/zhzLuke96/douyin-dl-user-js/releases/latest/download/dy-dl.user.js
+// @supportURL      https://github.com/Zhy54/douyin-dl-user-js
+// @downloadURL     ${forkUpdateUrl}
+// @updateURL       ${forkUpdateUrl}
 // @grant           GM_xmlhttpRequest
 // @connect         *
 // ==/UserScript==
