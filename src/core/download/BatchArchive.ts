@@ -11,6 +11,7 @@ interface WritablePermission {
 }
 
 const DESTINATION_KEY = "default-destination"
+const DESTINATION_CHANNEL = "dy-dl-archive-destination"
 const LOCK = "dy-dl-local-archive"
 const READ_WRITE = { mode: "readwrite" } as const
 
@@ -205,12 +206,19 @@ export interface ArchiveDestinationSettings {
   root?: ArchiveDirectory
 }
 
-export class BatchDestination extends Emitter<{ changed: [] }> {
+export class BatchDestination extends Emitter<{ changed: []; saved: [] }> {
   forceNextBatch = false
   message = ""
+  private readonly channel?: BroadcastChannel
 
   constructor(private readonly history = archiveHistory) {
     super()
+    if (typeof window !== "undefined" && typeof window.BroadcastChannel === "function") {
+      this.channel = new window.BroadcastChannel(DESTINATION_CHANNEL)
+      this.channel.onmessage = ({ data }) => {
+        if (data === "saved") this.destinationSaved()
+      }
+    }
   }
 
   get supported(): boolean {
@@ -248,7 +256,13 @@ export class BatchDestination extends Emitter<{ changed: [] }> {
     if (enabled && !root) throw new Error("请先选择并授权保存根目录。")
     archivePath(template)
     await this.history.saveSetting(DESTINATION_KEY, { enabled, template: template.trim(), rootId: root?.id })
+    this.channel?.postMessage("saved")
+    this.destinationSaved()
+  }
+
+  private destinationSaved() {
     this.message = ""
+    this.emit("saved")
     this.emit("changed")
   }
 

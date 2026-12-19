@@ -13,26 +13,28 @@ export function BatchDestinationControls({ manager }: { manager: ProfileDownload
   const [, refresh] = useState(0)
   const destination = manager.destination
   useEffect(() => {
-    let mounted = true
-    const load = () =>
+    let revision = 0
+    const load = () => {
+      const current = ++revision
       void destination.read().then(
         (saved) => {
-          if (mounted) {
+          if (current === revision) {
             setConfig(saved)
             setReadError(false)
           }
         },
         () => {
-          if (mounted) setReadError(true)
+          if (current === revision) setReadError(true)
         },
       )
+    }
     load()
     const update = () => refresh((count) => count + 1)
     const offDestination = destination.on("changed", load)
     const offState = manager.on("stateChanged", update)
     const offConfig = Config.global.events.on("config_change", update)
     return () => {
-      mounted = false
+      ++revision
       offDestination()
       offState()
       offConfig()
@@ -44,7 +46,7 @@ export function BatchDestinationControls({ manager }: { manager: ProfileDownload
   return (
     <div className={wrap}>
       <div aria-live="polite">
-        本批保存到 <strong>{readError ? "无法读取保存设置" : config ? path : "正在读取…"}</strong>
+        新下载保存到 <strong>{readError ? "无法读取保存设置" : config ? path : "正在读取…"}</strong>
       </div>
       {destination.message && <span role="status">{destination.message}</span>}
       {config?.enabled && (
