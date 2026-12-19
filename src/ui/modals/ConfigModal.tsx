@@ -589,23 +589,31 @@ const archiveFieldLabels: Record<(typeof ARCHIVE_PATH_FIELDS)[number], string> =
 }
 
 const ArchiveDestinationTab = () => {
-  const [draft, setDraft] = useState<ArchiveDestinationSettings>()
+  const [saved, setSaved] = useState<ArchiveDestinationSettings>()
+  const [edits, setDraft] = useState<ArchiveDestinationSettings>()
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState("")
   useEffect(() => {
-    let mounted = true
-    void batchDestination.read().then(
-      (saved) => {
-        if (mounted) setDraft(saved)
-      },
-      () => {
-        if (mounted) setMessage("无法读取本地保存设置。")
-      },
-    )
+    let revision = 0
+    const load = () => {
+      const current = ++revision
+      void batchDestination.read().then(
+        (settings) => {
+          if (current === revision) setSaved(settings)
+        },
+        () => {
+          if (current === revision) setMessage("无法读取本地保存设置。")
+        },
+      )
+    }
+    const off = batchDestination.on("saved", load)
+    load()
     return () => {
-      mounted = false
+      ++revision
+      off()
     }
   }, [])
+  const draft = edits ?? saved
   if (!draft) return <p role="status">{message || "正在读取…"}</p>
   let preview = ""
   let invalid = ""
@@ -683,6 +691,11 @@ const ArchiveDestinationTab = () => {
           <span className={c.label}>示例去向</span>
           <span className={c.value}>{invalid || <code className={c.codeBlock}>{preview}</code>}</span>
         </div>
+        {edits && saved && (
+          <div className={c.hintText} aria-live="polite">
+            当前已保存的去向：{saved.enabled ? [saved.root?.label || "根目录未授权", saved.template].filter(Boolean).join(" / ") : "原下载方式"}
+          </div>
+        )}
       </fieldset>
       <button
         className={c.btnSave}
@@ -690,6 +703,7 @@ const ArchiveDestinationTab = () => {
         onClick={() =>
           void run(async () => {
             await batchDestination.save(draft)
+            setDraft(undefined)
             return "目录设置已保存，单条下载和作者页批量下载都会使用。"
           })
         }
