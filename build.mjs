@@ -5,7 +5,7 @@ const args = process.argv.slice(2)
 const isWatch = args.includes("--watch")
 const isMinify = args.includes("--minify")
 
-const forkVersion = "1.5.15.7"
+const forkVersion = "1.5.15.8"
 const forkUpdateUrl = "https://github.com/Zhy54/douyin-dl-user-js/releases/latest/download/douyin-local-archive.user.js"
 
 const USERSCRIPT_HEADER = `// ==UserScript==
