@@ -463,10 +463,11 @@ export const ProfileJobModalApp = ({ downloadManager, onClose }: { downloadManag
       .map((id) => {
         const media = downloadManager.dataService.feedMediaCache.get(id)
         if (!media) return null
-        const downloaded = downloadManager.jobState?.downloadedIds?.includes(id) || false
-        const failed = downloadManager.jobState?.failedItems?.[id]
-        const coverDownloaded = downloadManager.jobState?.coverDownloadedIds?.includes(id) || false
-        const coverFailed = downloadManager.jobState?.coverFailedItems?.[id]
+        const status = downloadManager.getFeedCardStatus(id)
+        const downloaded = status.contentDownloaded
+        const failed = status.failed ? downloadManager.jobState?.failedItems?.[id] : undefined
+        const coverDownloaded = status.coverDownloaded
+        const coverFailed = status.coverFailed ? downloadManager.jobState?.coverFailedItems?.[id] : undefined
         const bitRateList: Array<{ dataSize?: number }> = media.video?.bitRateList || []
         const maxSize = bitRateList.reduce((max: number, item) => Math.max(max, item.dataSize || 0), media.video?.dataSize || 0)
         const albumSize = (media.images || []).reduce((sum: number, img: any) => sum + (img.video?.dataSize || 0), 0)

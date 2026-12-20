@@ -145,6 +145,30 @@ export class ProfileDownloadState {
     this._remove_legacy(profileKey)
   }
 
+  static async downloadMarks(): Promise<{ content: Set<string>; cover: Set<string> }> {
+    const content = new Set<string>()
+    const cover = new Set<string>()
+    const addMarks = (state: Partial<ProfileState>) => {
+      if (Array.isArray(state.downloadedIds)) state.downloadedIds.forEach((id) => content.add(id))
+      if (Array.isArray(state.coverDownloadedIds)) state.coverDownloadedIds.forEach((id) => cover.add(id))
+    }
+    try {
+      const db = await getProfileStateDB()
+      const records = await requestResult(db.transaction(STORE_NAME).objectStore(STORE_NAME).getAll() as IDBRequest<ProfileState[]>)
+      records.forEach(addMarks)
+    } catch (error) {
+      console.warn("[dy-dl]读取旧批量下载标记失败", error)
+    }
+    // IndexedDB 不可用时，旧记录仍可能保留在 localStorage。
+    for (let index = 0; index < localStorage.length; index++) {
+      const key = localStorage.key(index)
+      if (!key?.startsWith(this.STORAGE_PREFIX)) continue
+      const state = this._read_legacy(key.slice(this.STORAGE_PREFIX.length))
+      if (state) addMarks(state)
+    }
+    return { content, cover }
+  }
+
   static async pruneOldStates(): Promise<void> {
     try {
       const db = await getProfileStateDB()

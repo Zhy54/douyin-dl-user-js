@@ -1,9 +1,22 @@
 import { normalizeFilename } from "../../utils/string"
+import type { MediaLite } from "../../types/lite"
 
 export interface ArchiveMedia {
   workId: string
   kind: "image" | "video" | "cover"
   index: number
+}
+
+export function contentParts(media: MediaLite): Array<Pick<ArchiveMedia, "kind" | "index">> {
+  return Array.isArray(media.images) && media.images.length
+    ? Array.from(media.images, (item, index) => ({ kind: item?.video ? "video" : "image", index: index + 1 }))
+    : [{ kind: "video", index: 1 }]
+}
+
+export const partKey = ({ kind, index }: Pick<ArchiveMedia, "kind" | "index">) => `${kind}:${index}`
+
+function browserDownloadKey(workId: string, type: "content" | "cover") {
+  return `browser-download:${workId}:${type}`
 }
 
 export interface ArchiveRecord extends ArchiveMedia {
@@ -145,6 +158,34 @@ export class ArchiveHistory {
   async forMedia({ workId, kind, index }: ArchiveMedia): Promise<ArchiveRecord[]> {
     const db = await this.database()
     return archiveRequest(db.transaction(HISTORY).objectStore(HISTORY).index("media").getAll([workId, kind, index]))
+  }
+
+  async forWorks(workIds: string[]) {
+    if (!workIds.length) return []
+    const db = await this.database()
+    const tx = db.transaction([HISTORY, SETTINGS])
+    const files = tx.objectStore(HISTORY)
+    const settings = tx.objectStore(SETTINGS)
+    return Promise.all(
+      workIds.map(async (workId) => {
+        // 利用现有的复合主键前缀，只读取当前页面涉及的作品。
+        const [records, browserContent, browserCover] = await Promise.all([
+          archiveRequest<ArchiveRecord[]>(files.getAll(IDBKeyRange.bound([workId], [workId, []], false, true))),
+          archiveRequest<string | undefined>(settings.get(browserDownloadKey(workId, "content"))),
+          archiveRequest<boolean | undefined>(settings.get(browserDownloadKey(workId, "cover"))),
+        ])
+        return { workId, records, browserContent, browserCover }
+      }),
+    )
+  }
+
+  async recordBrowserDownload(workId: string | undefined, type: "content" | "cover", parts?: string): Promise<void> {
+    if (!validWorkId(workId)) return
+    try {
+      await this.saveSetting(browserDownloadKey(workId, type), type === "cover" ? true : parts)
+    } catch (error) {
+      console.warn("[dy-dl]保存普通下载记录失败", error)
+    }
   }
 
   async record(record: ArchiveRecord): Promise<void> {
