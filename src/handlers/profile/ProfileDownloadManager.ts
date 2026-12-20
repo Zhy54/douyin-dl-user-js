@@ -3,6 +3,8 @@ import { ArchiveSettingsUnavailable, archiveWriteError, batchDestination, type A
 import { ArchivePathError } from "../../core/download/ArchivePathTemplate"
 import { backupArchiveAfterBatch } from "../../core/download/ArchiveBackup"
 import { ProfileDownloadState, type ProfileState } from "../../core/download/ProfileDownloadState"
+import { readWorkDownloadStatuses, type WorkDownloadStatus } from "../../core/download/WorkDownloadStatus"
+import type { MediaLite } from "../../types/lite"
 import { throttle } from "../../utils/performance"
 import type { MediaHandler } from "../MediaHandler"
 import type { ProfileDataService } from "./ProfileDataService"
@@ -71,6 +73,8 @@ export class ProfileDownloadManager extends Emitter<Events> {
   private _loadPromise: Promise<ProfileState | null> | null = null
   private _loadProfileKey = ""
   private _saveQueue: Promise<void> = Promise.resolve()
+  private downloadStatuses = new Map<string, WorkDownloadStatus>()
+  private statusRefresh?: Promise<void>
   private _storageInit = ProfileDownloadState.migrateLegacyStorage().then(() => ProfileDownloadState.pruneOldStates())
 
   constructor({ mediaHandler, dataService }: { mediaHandler: MediaHandler; dataService: ProfileDataService }) {
@@ -94,6 +98,37 @@ export class ProfileDownloadManager extends Emitter<Events> {
       this.emit("stateChanged", this)
       this.emit("countsUpdated", this.getCounts())
     }
+    await this.refreshDownloadStatuses()
+  }
+
+  private async refreshDownloadStatuses() {
+    if (this.statusRefresh) await this.statusRefresh
+    const state = this.jobState
+    if (!state) return
+    if (this.statusRefresh) return this.statusRefresh
+    const mediaById = new Map<string, MediaLite>()
+    for (const id of state.knownIds) {
+      const media = this.dataService.feedMediaCache.get(id)
+      if (media) mediaById.set(id, media)
+    }
+    const refresh = readWorkDownloadStatuses(mediaById)
+      .then((statuses) => {
+        if (this.jobState !== state) return
+        const changed =
+          statuses.size !== this.downloadStatuses.size ||
+          [...statuses].some(([id, value]) => {
+            const previous = this.downloadStatuses.get(id)
+            return previous?.content !== value.content || previous?.cover !== value.cover
+          })
+        this.downloadStatuses = statuses
+        if (changed) this.emit("stateChanged", this)
+      })
+      .catch((error) => console.warn("[dy-dl]读取作品下载状态失败", error))
+      .finally(() => {
+        this.statusRefresh = undefined
+      })
+    this.statusRefresh = refresh
+    return refresh
   }
 
   // 确保 jobState 与当前页面 profile 匹配
@@ -139,7 +174,8 @@ export class ProfileDownloadManager extends Emitter<Events> {
 
   /** 页面跳转后同步当前会话状态 */
   async syncPageState() {
-    await this._ensureJobState()
+    if (this.dataService.isProfilePage()) await this.collect()
+    else await this._ensureJobState()
     this.emit("stateChanged", this)
   }
 
@@ -297,24 +333,36 @@ export class ProfileDownloadManager extends Emitter<Events> {
 
   getFeedCardStatus(awemeId: string): FeedCardStatus {
     const running = this._itemStatus[awemeId] === "running"
+    const downloaded = this.downloadStatuses.get(awemeId)
     return {
       selected: this.selectedIds.has(awemeId),
-      contentDownloaded: this.jobState?.downloadedIds?.includes(awemeId) || false,
-      coverDownloaded: this.jobState?.coverDownloadedIds?.includes(awemeId) || false,
-      failed: Boolean(this.jobState?.failedItems?.[awemeId]),
-      coverFailed: Boolean(this.jobState?.coverFailedItems?.[awemeId]),
+      contentDownloaded: downloaded?.content || false,
+      coverDownloaded: downloaded?.cover || false,
+      failed: !downloaded?.content && Boolean(this.jobState?.failedItems?.[awemeId]),
+      coverFailed: !downloaded?.cover && Boolean(this.jobState?.coverFailedItems?.[awemeId]),
       running,
       runningType: running ? this.currentDownloadType : null,
     }
   }
 
   getCounts() {
+    let downloaded = 0
+    let coverDownloaded = 0
+    let failed = 0
+    let coverFailed = 0
+    for (const id of this.jobState?.knownIds || []) {
+      const status = this.getFeedCardStatus(id)
+      if (status.contentDownloaded) downloaded++
+      if (status.coverDownloaded) coverDownloaded++
+      if (status.failed) failed++
+      if (status.coverFailed) coverFailed++
+    }
     return {
       known: this.jobState?.knownIds?.length || 0,
-      downloaded: this.jobState?.downloadedIds?.length || 0,
-      failed: Object.keys(this.jobState?.failedItems || {}).length,
-      coverDownloaded: this.jobState?.coverDownloadedIds?.length || 0,
-      coverFailed: Object.keys(this.jobState?.coverFailedItems || {}).length,
+      downloaded,
+      failed,
+      coverDownloaded,
+      coverFailed,
       selected: this.selectedIds.size,
       is_selected_all: this.isSelectAll(),
     }
@@ -330,12 +378,10 @@ export class ProfileDownloadManager extends Emitter<Events> {
     const statuses: Record<string, JobItemStatus> = {}
     if (!this.jobState) return statuses
     const isCover = this.currentDownloadType === "cover"
-    const downloadedSet = new Set(isCover ? this.jobState.coverDownloadedIds || [] : this.jobState.downloadedIds || [])
-    const failedItems = isCover ? this.jobState.coverFailedItems || {} : this.jobState.failedItems || {}
-    const failedSet = new Set(Object.keys(failedItems))
     this.selectedIds.forEach((id) => {
-      if (failedSet.has(id)) statuses[id] = "failed"
-      else if (downloadedSet.has(id)) statuses[id] = "success"
+      const status = this.getFeedCardStatus(id)
+      if (isCover ? status.coverFailed : status.failed) statuses[id] = "failed"
+      else if (isCover ? status.coverDownloaded : status.contentDownloaded) statuses[id] = "success"
       else statuses[id] = "pending"
     })
     return statuses
@@ -496,8 +542,16 @@ export class ProfileDownloadManager extends Emitter<Events> {
     const downloadedSet = new Set(downloadedIds)
     const failedSet = new Set(Object.keys(failedItems))
     const selectedIdsArray = [...this.selectedIds].filter((id) => this._matchesPublication(id))
-    const pendingIds = archive ? selectedIdsArray : selectedIdsArray.filter((id) => !downloadedSet.has(id) || failedSet.has(id))
-    this._itemStatus = archive ? Object.fromEntries(pendingIds.map((id) => [id, "pending"])) : this._deriveItemStatuses()
+    if (!archive) await this.refreshDownloadStatuses()
+    const pendingIds = archive
+      ? selectedIdsArray
+      : selectedIdsArray.filter((id) => {
+          if (!downloadedSet.has(id) || failedSet.has(id)) return true
+          const images = this.dataService.feedMediaCache.get(id)?.images
+          return downloadType === "content" && Array.isArray(images) && images.length > 0 && !this.downloadStatuses.get(id)?.content
+        })
+    const pending = new Set(pendingIds)
+    this._itemStatus = Object.fromEntries(selectedIdsArray.map((id) => [id, pending.has(id) ? "pending" : "success"]))
     this.emit("stateChanged", this)
 
     if (pendingIds.length === 0) {
@@ -516,6 +570,7 @@ export class ProfileDownloadManager extends Emitter<Events> {
     const concurrency = this._concurrency
     this._push_log("info", `并发数：${concurrency}`)
     await this._runConcurrentWorkers(pendingIds, downloadType, concurrency, archive)
+    await this.refreshDownloadStatuses()
     if (!this.jobState) return
     if (this.jobStopRequested) {
       this.jobState.status = this.jobEndRequested ? "idle" : "paused"

@@ -4,7 +4,7 @@ import { Downloader } from "../core/download/Downloader"
 import { DownloadHistory } from "../core/download/DownloadHistory"
 import { ArchiveSettingsUnavailable, archiveWriteError, batchDestination, type ArchiveBatch } from "../core/download/BatchArchive"
 import { backupArchiveAfterBatch } from "../core/download/ArchiveBackup"
-import { validWorkId, type ArchiveMedia } from "../core/download/ArchiveHistory"
+import { archiveHistory, contentParts, partKey, validWorkId, type ArchiveMedia } from "../core/download/ArchiveHistory"
 import { ArchivePathError } from "../core/download/ArchivePathTemplate"
 import { Modal } from "../ui/modals/Modal"
 import { createToast } from "../utils/dom"
@@ -305,6 +305,7 @@ export class MediaHandler {
     const filename_base = this._build_filename(media)
     // 判断是否为图集
     const isAlbum = Array.isArray(images) && images.length > 0
+    const parts = contentParts(media)
     const total = isAlbum ? images.length : 1
     const scopedToast = toast || createToast(toastTarget, 5000)
     const toastUpdate = (msg: string, dur = 5000) => {
@@ -322,7 +323,7 @@ export class MediaHandler {
         toastUpdate("下载图集 (" + (idx + 1) + "/" + total + ")")
         const item = images[idx]
         const fn = filename_base + "_" + (idx + 1)
-        const kind = item.video ? "video" : "image"
+        const { kind } = parts[idx]
         const imageUrls = item.urlList?.filter(Boolean)
         const urls = item.video ? this._get_video_urls(item.video) : imageUrls?.length ? imageUrls : item.downloadUrlList?.filter(Boolean) || []
         const dl = await this._download_part(media, kind, idx + 1, urls, fn, { archive, alertOnFail })
@@ -334,21 +335,22 @@ export class MediaHandler {
         }
       }
       if (savedCount && addHistory) DownloadHistory.add(media)
-      if (archive && downloadedCount < total) {
-        return { ok: false, reason: "download_failed", message: `图集已确认 ${downloadedCount}/${total} 项。${lastError || "请重试补漏。"}` }
+      if (downloadedCount < total) {
+        const message = `图集已确认 ${downloadedCount}/${total} 项。${lastError || "请重试补漏。"}`
+        toastUpdate(message)
+        if (alertOnFail && downloadedCount === 0) alert("[dy-dl]图集下载失败")
+        return { ok: false, reason: "download_failed", message }
       }
+      if (!archive) await archiveHistory.recordBrowserDownload(media.awemeId, "content", parts.map(partKey).join(","))
       toastUpdate(archive ? "图集已核验完整" : "图集下载完成")
-      if (downloadedCount === 0 && images.length > 0) {
-        if (alertOnFail) alert("[dy-dl]图集下载失败")
-        return { ok: false, reason: "no_valid_media", message: lastError || "图集下载失败" }
-      }
-      return { ok: downloadedCount > 0 }
+      return { ok: true }
     }
 
     // 单视频或单图片（老版本可能直接在video字段放图片信息，但新版通常是images）
     toastUpdate("正在下载...")
     const dl = await this._download_part(media, "video", 1, this._get_video_urls(video), filename_base, { archive, alertOnFail })
     if (dl.ok) {
+      if (!archive) await archiveHistory.recordBrowserDownload(media.awemeId, "content", parts.map(partKey).join(","))
       if (!dl.reused && addHistory) DownloadHistory.add(media)
       toastUpdate(dl.reused ? "已核验本地文件" : "下载完成")
       return { ok: true }
@@ -366,6 +368,7 @@ export class MediaHandler {
     const coverUrl = getBestCoverUrl(media)
     const dl = await this._download_part(media, "cover", 1, coverUrl ? [coverUrl] : [], "thumb_" + this._build_filename(media), { archive, alertOnFail })
     if (!dl.ok) return { ok: false, reason: coverUrl ? "cover_download_failed" : "no_cover", message: dl.error_msg || "封面下载失败" }
+    if (!archive) await archiveHistory.recordBrowserDownload(media.awemeId, "cover")
     return { ok: true }
   }
 
@@ -422,7 +425,9 @@ export class MediaHandler {
     }
 
     // 4. 执行下载
-    this.downloader.download_file(bestThumb, "thumb_" + this._build_filename(this.current_media), [], { media: this.current_media, mediaType: "image" })
+    const media = this.current_media
+    const saved = await this.downloader.download_file(bestThumb, "thumb_" + this._build_filename(media), [], { media, mediaType: "image" })
+    if (saved) await archiveHistory.recordBrowserDownload(media.awemeId, "cover")
   }
 
   // 显示媒体详情
