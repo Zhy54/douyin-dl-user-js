@@ -2,9 +2,10 @@ import { render } from "preact"
 import { Config } from "../core/Config"
 import { Downloader } from "../core/download/Downloader"
 import { DownloadHistory } from "../core/download/DownloadHistory"
-import { ArchiveSettingsUnavailable, archiveWriteError, batchDestination, type ArchiveBatch } from "../core/download/BatchArchive"
+import { ArchiveSettingsUnavailable, archiveWriteError, batchDestination, type ArchiveBatch, type ArchiveLookup } from "../core/download/BatchArchive"
+import { registerDownloadedAuthor } from "../core/download/AuthorRegister"
 import { backupArchiveAfterBatch } from "../core/download/ArchiveBackup"
-import { archiveHistory, contentParts, partKey, validWorkId, type ArchiveMedia } from "../core/download/ArchiveHistory"
+import { archiveHistory, contentParts, partKey, validWorkId, type ArchiveMedia, type ContentSelection } from "../core/download/ArchiveHistory"
 import { ArchivePathError } from "../core/download/ArchivePathTemplate"
 import { Modal } from "../ui/modals/Modal"
 import { createToast } from "../utils/dom"
@@ -260,15 +261,15 @@ export class MediaHandler {
     index: number,
     urls: string[],
     filename: string,
-    options: { archive?: ArchiveBatch; alertOnFail: boolean },
+    options: { archive?: ArchiveBatch; lookup?: ArchiveLookup; alertOnFail: boolean },
   ): Promise<{ ok: boolean; error_msg: string; reused?: boolean }> {
-    const { archive, alertOnFail } = options
+    const { archive, lookup, alertOnFail } = options
     const workId = media.awemeId
     if (archive && !validWorkId(workId)) return { ok: false, error_msg: "无法取得稳定作品 ID，未写入本地目录" }
     const part: ArchiveMedia = { workId, kind, index }
-    if (archive) {
+    if ((archive || lookup) && validWorkId(workId)) {
       try {
-        if (await archive.hasFile(part)) return { ok: true, error_msg: "", reused: true }
+        if (await (archive ? archive.hasFile(part) : lookup?.hasFile(part))) return { ok: true, error_msg: "", reused: true }
       } catch (error) {
         return { ok: false, error_msg: archiveWriteError(error) }
       }
@@ -294,9 +295,11 @@ export class MediaHandler {
       alertOnFail?: boolean
       addHistory?: boolean
       archive?: ArchiveBatch
+      lookup?: ArchiveLookup
+      contentSelection?: ContentSelection
     } = {},
   ) {
-    const { toastTarget = null, toast = null, toastPrefix = "", alertOnFail = true, addHistory = true, archive } = options
+    const { toastTarget = null, toast = null, toastPrefix = "", alertOnFail = true, addHistory = true, archive, lookup, contentSelection = "all" } = options
     if (!media) {
       if (alertOnFail) alert("[dy-dl]无当前媒体信息")
       return { ok: false, reason: "missing_media" }
@@ -306,7 +309,10 @@ export class MediaHandler {
     // 判断是否为图集
     const isAlbum = Array.isArray(images) && images.length > 0
     const parts = contentParts(media)
-    const total = isAlbum ? images.length : 1
+    const requested = parts.filter(({ kind }) => contentSelection === "all" || kind === contentSelection)
+    const total = requested.length
+    if (!total) return { ok: false, reason: "no_matching_content", message: "没有符合所选类型的内容。" }
+    const entireWork = total === parts.length
     const scopedToast = toast || createToast(toastTarget, 5000)
     const toastUpdate = (msg: string, dur = 5000) => {
       const p = toastPrefix ? toastPrefix + " " + msg : msg
@@ -318,39 +324,42 @@ export class MediaHandler {
       // TODO 要是能支持 zip 打包会更好一点
       let downloadedCount = 0
       let savedCount = 0
+      let verifiedLocal = false
       let lastError = ""
-      for (let idx = 0; idx < images.length; idx++) {
-        toastUpdate("下载图集 (" + (idx + 1) + "/" + total + ")")
-        const item = images[idx]
-        const fn = filename_base + "_" + (idx + 1)
-        const { kind } = parts[idx]
+      for (const [position, { kind, index }] of requested.entries()) {
+        toastUpdate("下载图集 (" + (position + 1) + "/" + total + ")")
+        const item = images[index - 1]
+        const fn = filename_base + "_" + index
         const imageUrls = item.urlList?.filter(Boolean)
         const urls = item.video ? this._get_video_urls(item.video) : imageUrls?.length ? imageUrls : item.downloadUrlList?.filter(Boolean) || []
-        const dl = await this._download_part(media, kind, idx + 1, urls, fn, { archive, alertOnFail })
+        const dl = await this._download_part(media, kind, index, urls, fn, { archive, lookup, alertOnFail })
         if (dl.ok) {
           downloadedCount++
           if (!dl.reused) savedCount++
+          verifiedLocal ||= Boolean(archive || dl.reused)
         } else {
           lastError ||= dl.error_msg
         }
       }
       if (savedCount && addHistory) DownloadHistory.add(media)
+      if (verifiedLocal) await registerDownloadedAuthor(media)
       if (downloadedCount < total) {
         const message = `图集已确认 ${downloadedCount}/${total} 项。${lastError || "请重试补漏。"}`
         toastUpdate(message)
         if (alertOnFail && downloadedCount === 0) alert("[dy-dl]图集下载失败")
         return { ok: false, reason: "download_failed", message }
       }
-      if (!archive) await archiveHistory.recordBrowserDownload(media.awemeId, "content", parts.map(partKey).join(","))
-      toastUpdate(archive ? "图集已核验完整" : "图集下载完成")
+      if (!archive && entireWork && savedCount === total) await archiveHistory.recordBrowserDownload(media.awemeId, "content", parts.map(partKey).join(","))
+      toastUpdate(!entireWork ? `已处理所选类型的 ${total} 项` : savedCount === 0 ? "已核验整个图集" : downloadedCount > savedCount ? `已跳过 ${downloadedCount - savedCount} 项，补齐 ${savedCount} 项` : "图集下载完成")
       return { ok: true }
     }
 
     // 单视频或单图片（老版本可能直接在video字段放图片信息，但新版通常是images）
     toastUpdate("正在下载...")
-    const dl = await this._download_part(media, "video", 1, this._get_video_urls(video), filename_base, { archive, alertOnFail })
+    const dl = await this._download_part(media, "video", 1, this._get_video_urls(video), filename_base, { archive, lookup, alertOnFail })
     if (dl.ok) {
-      if (!archive) await archiveHistory.recordBrowserDownload(media.awemeId, "content", parts.map(partKey).join(","))
+      if (archive || dl.reused) await registerDownloadedAuthor(media)
+      if (!archive && !dl.reused) await archiveHistory.recordBrowserDownload(media.awemeId, "content", parts.map(partKey).join(","))
       if (!dl.reused && addHistory) DownloadHistory.add(media)
       toastUpdate(dl.reused ? "已核验本地文件" : "下载完成")
       return { ok: true }
@@ -359,16 +368,17 @@ export class MediaHandler {
     return { ok: false, reason: "no_valid_media", message: dl.error_msg || "无法下载当前媒体" }
   }
 
-  async _download_cover_logic(media: any, options: { alertOnFail?: boolean; archive?: ArchiveBatch } = {}) {
-    const { alertOnFail = true, archive } = options
+  async _download_cover_logic(media: any, options: { alertOnFail?: boolean; archive?: ArchiveBatch; lookup?: ArchiveLookup } = {}) {
+    const { alertOnFail = true, archive, lookup } = options
     if (!media) {
       if (alertOnFail) alert("[dy-dl]无当前媒体信息")
       return { ok: false, reason: "missing_media" }
     }
     const coverUrl = getBestCoverUrl(media)
-    const dl = await this._download_part(media, "cover", 1, coverUrl ? [coverUrl] : [], "thumb_" + this._build_filename(media), { archive, alertOnFail })
+    const dl = await this._download_part(media, "cover", 1, coverUrl ? [coverUrl] : [], "thumb_" + this._build_filename(media), { archive, lookup, alertOnFail })
     if (!dl.ok) return { ok: false, reason: coverUrl ? "cover_download_failed" : "no_cover", message: dl.error_msg || "封面下载失败" }
-    if (!archive) await archiveHistory.recordBrowserDownload(media.awemeId, "cover")
+    if (archive || dl.reused) await registerDownloadedAuthor(media)
+    if (!archive && !dl.reused) await archiveHistory.recordBrowserDownload(media.awemeId, "cover")
     return { ok: true }
   }
 
@@ -385,7 +395,15 @@ export class MediaHandler {
       return false
     })
     if (destination === false) return
-    if (!destination) return this._download_media_logic(media, { toastTarget })
+    if (!destination) {
+      try {
+        const lookup = await batchDestination.ordinaryLookup()
+        return await this._download_media_logic(media, { toastTarget, lookup })
+      } catch (error) {
+        alert(archiveWriteError(error))
+        return
+      }
+    }
 
     let archive: ArchiveBatch
     try {

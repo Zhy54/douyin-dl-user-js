@@ -1,3 +1,5 @@
+import type { ContentSelection } from "./ArchiveHistory"
+
 export interface ProfileState {
   version: number
   profileKey: string
@@ -9,6 +11,7 @@ export interface ProfileState {
   updatedAt: number
   lastRunAt: number
   completedAt: number
+  activeContentSelection?: ContentSelection
   knownIds: string[]
   downloadedIds: string[]
   failedItems: Record<string, { count?: number; reason?: string; message?: string; updatedAt?: number; desc?: string }>
@@ -242,6 +245,7 @@ export class ProfileDownloadState {
       secUid: profile.secUid || source.secUid || "",
       profileName: profile.profileName || source.profileName || "",
       tabKey: profile.tabKey || source.tabKey || "post",
+      activeContentSelection: source.activeContentSelection === "image" || source.activeContentSelection === "video" ? source.activeContentSelection : "all",
       knownIds: Array.isArray(source.knownIds) ? source.knownIds : [],
       downloadedIds: Array.isArray(source.downloadedIds) ? source.downloadedIds : [],
       failedItems: source.failedItems && typeof source.failedItems === "object" ? source.failedItems : {},

@@ -5,7 +5,13 @@ import { theme } from "../../utils/theme"
 import { Modal } from "./Modal"
 import { DownloadHistory } from "../../core/download/DownloadHistory"
 import { archiveHistory } from "../../core/download/ArchiveHistory"
-import { archiveBackupName, canChooseArchiveBackup, chooseArchiveBackup, disableArchiveBackup } from "../../core/download/ArchiveBackup"
+import {
+  archiveBackupName, archiveExportVolumes, archiveLimitMiB, canChooseArchiveBackup, canChooseArchiveFolder,
+  chooseArchiveBackup, chooseArchiveBackupFolder, disableArchiveBackup, exportArchiveFolder, setArchiveLimitMiB,
+} from "../../core/download/ArchiveBackup"
+import { DEFAULT_ARCHIVE_MIB, type ArchiveExportFilter } from "../../core/download/ArchiveVolumes"
+import { authorMarkdown, authorMarkdownStatus, authorRegisterChanged, canSyncAuthorMarkdown, chooseAuthorMarkdown, disableAuthorMarkdown, watchAuthorRegister } from "../../core/download/AuthorRegister"
+import { authorHome, type RegisteredAuthor } from "../../core/download/AuthorRegisterData"
 import { Downloader } from "../../core/download/Downloader"
 import { archiveWriteError, batchDestination, type ArchiveDestinationSettings } from "../../core/download/BatchArchive"
 import { ARCHIVE_PATH_FIELDS, ArchivePathError, archivePath } from "../../core/download/ArchivePathTemplate"
@@ -697,6 +703,48 @@ const ArchiveDestinationTab = () => {
           </div>
         )}
       </fieldset>
+      <fieldset className={c.fieldset}>
+        <legend className={c.legend}>旧存档去重</legend>
+        <div className={c.row}>
+          <span className={c.label}>旧存档根目录</span>
+          <div className={c.value}>
+            <span>{draft.reference?.name || "尚未选择"}</span>{" "}
+            <button
+              type="button"
+              className={c.btn}
+              disabled={busy || !batchDestination.supported}
+              onClick={() =>
+                void run(async () => {
+                  const reference = await batchDestination.chooseReference(draft.reference)
+                  if (!reference) return "已取消选择。"
+                  setDraft({ ...draft, reference })
+                  return "已选择旧存档根目录，点击「保存目录设置」启用。"
+                })
+              }
+            >
+              {draft.reference ? "更换旧存档目录" : "选择旧存档目录"}
+            </button>
+            {draft.reference && (
+              <>
+                <button
+                  type="button"
+                  className={c.btn}
+                  disabled={busy}
+                  onClick={() =>
+                    void run(async () => ((await batchDestination.authorizeReference(draft.reference!)) ? "旧存档目录已重新授权。" : "浏览器未授予读取权限。"))
+                  }
+                >
+                  重新授权
+                </button>
+                <button type="button" className={c.btn} disabled={busy} onClick={() => setDraft({ ...draft, reference: undefined })}>
+                  移除旧存档目录
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+        <div className={c.hintText}>选择生成历史 JSON 时使用的根目录，再到「下载历史」导入 JSON。下载前会逐张核验旧存档里的文件。</div>
+      </fieldset>
       <button
         className={c.btnSave}
         disabled={busy || Boolean(invalid) || (draft.enabled && !draft.root)}
@@ -750,23 +798,35 @@ const ArchiveHistoryControls = () => {
   const [backupName, setBackupName] = useState<string>()
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState("")
+  const [authors, setAuthors] = useState<RegisteredAuthor[]>([])
+  const [limit, setLimit] = useState(String(DEFAULT_ARCHIVE_MIB))
+  const [filter, setFilter] = useState<ArchiveExportFilter>({ from: "", to: "" })
   const input = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     let mounted = true
-    void Promise.all([archiveHistory.count(), archiveBackupName()]).then(
-      ([count, name]) => {
+    void Promise.all([archiveHistory.count(), archiveBackupName(), archiveLimitMiB()]).then(
+      ([count, name, savedLimit]) => {
         if (mounted) {
           setCount(count)
           setBackupName(name)
+          setLimit(String(savedLimit))
         }
       },
       () => {
         if (mounted) setMessage("无法打开本地文件记录。")
       },
     )
+    const refreshAuthors = () => {
+      void archiveHistory.registeredAuthors().then((entries) => {
+        if (mounted) setAuthors(entries)
+      }).catch(() => {})
+    }
+    const off = watchAuthorRegister(refreshAuthors)
+    refreshAuthors()
     return () => {
       mounted = false
+      off()
     }
   }, [])
 
@@ -776,7 +836,7 @@ const ArchiveHistoryControls = () => {
       setMessage(await action())
     } catch (error) {
       const cancelled = error && typeof error === "object" && "name" in error && error.name === "AbortError"
-      setMessage(cancelled ? "已取消。" : failure)
+      setMessage(cancelled ? "已取消。" : error instanceof Error && error.name === "Error" ? error.message : failure)
     } finally {
       setBusy(false)
     }
@@ -784,16 +844,23 @@ const ArchiveHistoryControls = () => {
 
   const exportHistory = () =>
     run(async () => {
-      const json = await archiveHistory.exportJSON()
-      await new Downloader().download_blob(new Blob([json], { type: "application/json" }), "douyin-local-archive.json")
-      return "已发起 JSON 下载。"
+      const volumes = await archiveExportVolumes(filter, Number(limit))
+      if (volumes.length > 1 && canChooseArchiveFolder()) return `本次需要 ${volumes.length} 个 JSON，请点「导出到目录」一次保存全部分卷。`
+      const downloader = new Downloader()
+      const batch = new Date().toISOString().replace(/[:.]/g, "-")
+      for (const [index, volume] of volumes.entries()) {
+        const name = volumes.length === 1 ? "douyin-local-archive.json" : `douyin-local-archive-${batch}-${index + 1}-of-${volumes.length}.json`
+        await downloader.download_blob(new Blob([volume], { type: "application/json" }), name)
+      }
+      return `已发起 ${volumes.length} 个 JSON 下载。`
     }, "导出历史失败。")
 
-  const importHistory = (file: File) =>
+  const importHistory = (files: File[]) =>
     run(async () => {
-      const imported = await archiveHistory.importJSON(await file.text())
+      const imported = await archiveHistory.importJSON(await Promise.all(files.map((file) => file.text())))
       setCount(await archiveHistory.count())
-      return `已合并 ${imported} 条文件记录。`
+      authorRegisterChanged()
+      return `已处理 ${files.length} 个 JSON 的 ${imported} 条文件记录，并合并了作者登记。`
     }, "导入失败，请检查 JSON 格式和浏览器存储。")
 
   return (
@@ -804,26 +871,69 @@ const ArchiveHistoryControls = () => {
           <button className={c.btn} disabled={busy} onClick={exportHistory}>
             导出 JSON
           </button>
+          {canChooseArchiveFolder() && (
+            <button className={c.btn} disabled={busy} onClick={() =>
+              void run(async () => {
+                const { count, name } = await exportArchiveFolder(filter, Number(limit))
+                return `已将 ${count} 个 JSON 导出到 ${name}。`
+              }, "导出目录失败。")
+            }>导出到目录</button>
+          )}
           <button className={c.btn} disabled={busy} onClick={() => input.current?.click()}>
             导入 JSON
           </button>
           <input
             type="file"
             accept=".json,application/json"
+            multiple
             hidden
             ref={input}
             onChange={(event) => {
-              const file = event.currentTarget.files?.[0]
+              const files = Array.from(event.currentTarget.files ?? [])
               event.currentTarget.value = ""
-              if (file) void importHistory(file)
+              if (files.length) void importHistory(files)
             }}
           />
         </div>
       </div>
-      {canChooseArchiveBackup() && (
+      <fieldset className={c.fieldset}>
+        <legend className={c.legend}>导出范围和分卷</legend>
+        <div className={c.row}>
+          <label>下载开始日期 <input className={c.input} type="date" value={filter.from} onInput={(event) => setFilter({ ...filter, from: event.currentTarget.value })} /></label>
+          <label>下载结束日期 <input className={c.input} type="date" value={filter.to} onInput={(event) => setFilter({ ...filter, to: event.currentTarget.value })} /></label>
+        </div>
+        <div className={c.row}>
+          <label>下载作者{" "}
+            <select className={c.input} value={filter.author ?? ""} onChange={(event) => setFilter({ ...filter, author: event.currentTarget.value, legacyName: "" })}>
+              <option value="">全部作者</option>
+              <option value="unknown">作者待识别</option>
+              {authors.map((author) => {
+                const latest = author.history[author.history.length - 1]
+                return <option key={author.secUid} value={author.secUid}>{latest.nickname || latest.douyinId || author.secUid}</option>
+              })}
+            </select>
+          </label>
+          <label>旧文件作者名 <input className={c.input} value={filter.legacyName ?? ""} placeholder="按文件名前缀精确匹配" onInput={(event) => setFilter({ ...filter, author: "", legacyName: event.currentTarget.value })} /></label>
+        </div>
+        <div className={c.row}>
+          <label>单个 JSON 上限 <input className={c.input} type="number" min="1" max="100" step="1" value={limit} onInput={(event) => setLimit(event.currentTarget.value)} /> MiB</label>
+          <button className={c.btn} disabled={busy} onClick={() => void run(async () => {
+            await setArchiveLimitMiB(Number(limit))
+            return "已保存分卷上限。"
+          }, "无法保存分卷上限。")}>保存上限</button>
+        </div>
+        <p className={c.hintText}>日期包含起止当天，旧档按已有的保存时间筛选。旧文件可在访问对应主页后补上作者关联，也可按文件名里的作者名提取。</p>
+      </fieldset>
+      {(canChooseArchiveBackup() || canChooseArchiveFolder()) && (
         <div>
           <span>{backupName ? `自动备份到 ${backupName}` : "自动备份已关闭"}</span>{" "}
-          <button
+          {canChooseArchiveFolder() && <button className={c.btn} disabled={busy} onClick={() =>
+            void run(async () => {
+              setBackupName(await chooseArchiveBackupFolder())
+              return "已启用分卷备份。查看目录中的「最新备份.txt」，并导入其指定子目录中的全部 JSON。"
+            }, "无法选择自动备份目录。")
+          }>选择自动备份目录</button>}
+          {canChooseArchiveBackup() && <button
             className={c.btn}
             disabled={busy}
             onClick={() =>
@@ -834,7 +944,7 @@ const ArchiveHistoryControls = () => {
             }
           >
             {backupName ? "重选或授权备份文件" : "选择自动备份文件"}
-          </button>
+          </button>}
           {backupName && (
             <button
               className={c.btn}
@@ -857,6 +967,114 @@ const ArchiveHistoryControls = () => {
   )
 }
 
+const AuthorRegisterControls = () => {
+  const [authors, setAuthors] = useState<RegisteredAuthor[]>([])
+  const [query, setQuery] = useState("")
+  const [markdown, setMarkdown] = useState<{ name?: string; error?: string }>({})
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState("")
+  useEffect(() => {
+    let request = 0
+    const load = () => {
+      const current = ++request
+      void Promise.all([archiveHistory.registeredAuthors(), authorMarkdownStatus()]).then(
+        ([records, status]) => {
+          if (current !== request) return
+          setAuthors(records)
+          setMarkdown(status)
+        },
+        () => {
+          if (current === request) setMessage("无法读取作者登记。")
+        },
+      )
+    }
+    const off = watchAuthorRegister(load)
+    load()
+    return () => {
+      ++request
+      off()
+    }
+  }, [])
+
+  const filtered = useMemo(() => {
+    const term = query.trim().toLowerCase()
+    const latest = (author: RegisteredAuthor) => author.history[author.history.length - 1].observedAt
+    return authors.filter((author) =>
+      !term || authorHome(author.secUid).toLowerCase().includes(term) ||
+      author.history.some((entry) => [entry.nickname, entry.douyinId].some((value) => value?.toLowerCase().includes(term))),
+    ).sort((a, b) => latest(b) - latest(a))
+  }, [authors, query])
+
+  const run = async (action: () => Promise<unknown>, success: string) => {
+    setBusy(true)
+    try {
+      await action()
+      setMessage(success)
+    } catch (error) {
+      setMessage(error instanceof Error && error.name === "AbortError" ? "已取消。" : error instanceof Error ? error.message : "操作失败。")
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section style={{ marginBottom: theme.spacing.lg }}>
+      <div className={c.flexBetween}>
+        <strong>下载过的作者（{authors.length}）</strong>
+        <div>
+          <button className={c.btn} disabled={busy} onClick={() =>
+            void run(async () => {
+              const content = authorMarkdown(await archiveHistory.registeredAuthors())
+              await new Downloader().download_blob(new Blob([content], { type: "text/markdown;charset=utf-8" }), "抖音已下载作者.md")
+            }, "已发起 Markdown 下载。")
+          }>导出 Markdown</button>
+          {canSyncAuthorMarkdown() && (
+            <button className={c.btn} disabled={busy} onClick={() => void run(chooseAuthorMarkdown, "已同步到所选 Markdown 文件。")}>
+              {markdown.name ? "重选或授权 Markdown" : "选择自动同步的 Markdown"}
+            </button>
+          )}
+          {markdown.name && (
+            <button className={c.btn} disabled={busy} onClick={() => void run(disableAuthorMarkdown, "已关闭 Markdown 同步。")}>关闭同步</button>
+          )}
+        </div>
+      </div>
+      <p className={c.hintText}>作者登记随上方 JSON 一起备份。{markdown.name ? `正在同步到 ${markdown.name}` : "可另存一份 Markdown。"} </p>
+      <input className={c.input} type="search" aria-label="搜索下载过的作者" placeholder="搜索现用或曾用昵称、抖音号、主页链接" value={query} onInput={(event) => setQuery(event.currentTarget.value)} />
+      {(markdown.error || message) && <p role="status">{markdown.error || message}</p>}
+      {filtered.length ? (
+        <table className={c.table}>
+          <thead><tr><th className={c.th}>昵称与历史</th><th className={c.th}>抖音号</th><th className={c.th}>主页</th><th className={c.th}>登记时间</th></tr></thead>
+          <tbody>
+            {filtered.map((author) => {
+              const current = author.history[author.history.length - 1]
+              return (
+                <tr key={author.secUid}>
+                  <td className={c.td}>
+                    {current.nickname || "—"}
+                    {author.history.length > 1 && (
+                      <details open={Boolean(query.trim()) || undefined}>
+                        <summary>曾用资料（{author.history.length - 1}）</summary>
+                        <ul>
+                          {author.history.slice(0, -1).reverse().map((entry, index) => (
+                            <li key={index}>过时 · {entry.nickname || "—"} · {entry.douyinId || "—"} · {new Date(entry.observedAt).toLocaleString()}</li>
+                          ))}
+                        </ul>
+                      </details>
+                    )}
+                  </td>
+                  <td className={c.td}>{current.douyinId || "—"}</td>
+                  <td className={c.td}><a href={authorHome(author.secUid)} target="_blank" rel="noopener noreferrer">主页</a></td>
+                  <td className={c.td}>{new Date(current.observedAt).toLocaleString()}</td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      ) : <p className={c.hintText}>{query.trim() ? "没有匹配的作者。" : "暂无已登记的作者。"}</p>}
+    </section>
+  )
+}
+
 const HistoryTab = () => {
   const [hist, setHist] = useState<any[]>([])
   useEffect(() => {
@@ -870,6 +1088,7 @@ const HistoryTab = () => {
   return (
     <div>
       <ArchiveHistoryControls />
+      <AuthorRegisterControls />
       <div className={c.flexBetween} style={{ marginBottom: theme.spacing.md }}>
         <span style={{ fontWeight: "bold", fontSize: theme.fontSize.sm }}>近期下载记录（最多50条）</span>
         {hist.length > 0 && (
