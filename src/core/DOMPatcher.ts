@@ -8,11 +8,11 @@ import type { DanmakuHandler } from "../handlers/DanmakuHandler"
 import type { ProfilePageHandler } from "../handlers/profile/ProfilePageHandler"
 import type { FeedCardStatus } from "../handlers/profile/ProfileDownloadManager"
 
-const FEED_STATUS_STYLES: Record<"running" | "downloaded" | "failed" | "pending", { background: string; border: string; color: string }> = {
-  running: { background: "#2b2b2d", border: "1px solid #ffb74d", color: "#ffd79a" },
-  downloaded: { background: "#2b2b2d", border: "1px solid #66bb6a", color: "#a5d6a7" },
-  failed: { background: "#2b2b2d", border: "1px solid #ef5350", color: "#ef9a9a" },
-  pending: { background: "#2b2b2d", border: "1px solid rgba(255,255,255,0.35)", color: "#fff" },
+const FEED_STATUS = {
+  running: { symbol: "…", description: "下载中", color: "#ffd79a" },
+  downloaded: { symbol: "√", description: "已下载", color: "#a5d6a7" },
+  failed: { symbol: "×", description: "下载失败", color: "#ef9a9a" },
+  pending: { symbol: "×", description: "未下载", color: "#fff" },
 }
 
 function formatFeedFileSize(bytes?: number): string {
@@ -20,7 +20,7 @@ function formatFeedFileSize(bytes?: number): string {
   const units = ["B", "KB", "MB", "GB", "TB"]
   const index = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)))
   const value = bytes / Math.pow(1024, index)
-  return value.toFixed(index === 0 ? 0 : 1) + " " + units[index]
+  return value.toFixed(index === 0 ? 0 : 1) + units[index]
 }
 
 function formatFeedDuration(duration?: number): string {
@@ -32,29 +32,26 @@ function formatFeedDuration(duration?: number): string {
   return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`
 }
 
-function applyFeedStatusStyle(el: HTMLElement, tone: keyof typeof FEED_STATUS_STYLES) {
-  const style = FEED_STATUS_STYLES[tone]
-  el.style.background = style.background
-  el.style.border = style.border
-  el.style.color = style.color
+function renderFeedStatus(el: HTMLElement, label: string, running: boolean, failed: boolean, downloaded: boolean) {
+  const status = FEED_STATUS[running ? "running" : failed ? "failed" : downloaded ? "downloaded" : "pending"]
+  el.textContent = label + status.symbol
+  el.style.color = status.color
+  return label + status.description
 }
 
-function getFeedMetaLines(media: any): string[] {
-  if (!media) return []
-  if (Array.isArray(media.images) && media.images.length > 0) return ["🖼️ 图集", `图片数: ${media.images.length}张`]
+function getFeedMetaText(media: any): string {
+  if (!media) return ""
+  if (Array.isArray(media.images) && media.images.length > 0) return `图集 ${media.images.length}张`
   const video = media.video
-  if (!video) return []
+  if (!video) return ""
   const candidates = (video.bitRateList || []).filter((item: any) => item?.format !== "dash" && (item.dataSize || item.width || item.height))
   const best = candidates.slice().sort((a: any, b: any) => (b.dataSize || 0) - (a.dataSize || 0))[0] || video
   const width = best.width || video.width
   const height = best.height || video.height
   const size = formatFeedFileSize(best.dataSize || video.dataSize)
   const duration = formatFeedDuration(video.duration)
-  const lines = ["🎬 视频"]
-  if (width && height) lines.push(`分辨率: ${width}x${height}`)
-  if (size) lines.push(`最大大小: ${size}`)
-  if (duration) lines.push(`时长: ${duration}`)
-  return lines
+  const firstLine = width && height ? `视频 ${width}*${height}` : "视频"
+  return [firstLine, [size, duration].filter(Boolean).join(" ")].filter(Boolean).join("\n")
 }
 
 const PLAYER_CONTROL_SELECTOR = ".douyin-player-controls, xg-controls"
@@ -318,34 +315,25 @@ export class DOMPatcher {
       touchAction: "manipulation",
     })
 
-    const badgeGroup = document.createElement("div")
-    Object.assign(badgeGroup.style, {
-      position: "absolute",
-      top: "10px",
-      left: "10px",
-      display: "flex",
-      flexDirection: "column",
-      alignItems: "flex-start",
-      gap: "8px",
-      maxWidth: "calc(100% - 20px)",
-      pointerEvents: "none",
-      userSelect: "none",
-    })
-
     const badge = document.createElement("div")
+    badge.className = "dy-dl-feed-actions"
     Object.assign(badge.style, {
+      position: "absolute",
+      top: "5px",
+      left: "5px",
       display: "inline-flex",
       alignItems: "center",
-      gap: "6px",
-      height: "27px",
-      padding: "0 10px",
+      gap: "5px",
+      minHeight: "20px",
+      padding: "1px 5px",
       boxSizing: "border-box",
-      borderRadius: "999px",
-      background: "#2b2b2d",
-      border: "1px solid rgba(255,255,255,0.35)",
+      borderRadius: "5px",
+      background: "rgba(20,20,22,0.82)",
       color: "#fff",
-      fontSize: "12px",
+      fontSize: "11px",
       fontFamily: "sans-serif",
+      whiteSpace: "nowrap",
+      pointerEvents: "none",
     })
     const cb = document.createElement("input")
     cb.type = "checkbox"
@@ -354,58 +342,33 @@ export class DOMPatcher {
     const label = document.createElement("span")
     label.className = "dy-dl-feed-select-label"
     label.textContent = "选择"
-    badge.append(cb, label)
-
-    const statusRow = document.createElement("div")
-    Object.assign(statusRow.style, {
-      display: "flex",
-      flexWrap: "wrap",
-      gap: "6px",
-    })
-
-    const makeStatusBadge = (className: string) => {
-      const el = document.createElement("div")
-      el.className = className
-      Object.assign(el.style, {
-        display: "inline-flex",
-        alignItems: "center",
-        height: "27px",
-        padding: "0 10px",
-        boxSizing: "border-box",
-        borderRadius: "999px",
-        background: "#2b2b2d",
-        border: "1px solid rgba(255,255,255,0.35)",
-        color: "#fff",
-        fontSize: "12px",
-        fontFamily: "sans-serif",
-        whiteSpace: "nowrap",
-      })
-      return el
-    }
-    const contentBadge = makeStatusBadge("dy-dl-feed-content-status")
-    const coverBadge = makeStatusBadge("dy-dl-feed-cover-status")
-    statusRow.append(contentBadge, coverBadge)
+    const contentBadge = document.createElement("span")
+    contentBadge.className = "dy-dl-feed-content-status"
+    const coverBadge = document.createElement("span")
+    coverBadge.className = "dy-dl-feed-cover-status"
+    badge.append(cb, label, contentBadge, coverBadge)
 
     const metaPanel = document.createElement("div")
     metaPanel.className = "dy-dl-feed-meta"
     Object.assign(metaPanel.style, {
-      display: "none",
-      flexDirection: "column",
-      gap: "2px",
-      maxWidth: "100%",
-      padding: "6px 10px",
+      position: "absolute",
+      right: "5px",
+      bottom: "5px",
+      maxWidth: "calc(100% - 10px)",
+      padding: "2px 5px",
       boxSizing: "border-box",
-      borderRadius: "10px",
-      background: "#2b2b2d",
-      border: "1px solid rgba(255,255,255,0.35)",
+      borderRadius: "5px",
+      background: "rgba(20,20,22,0.82)",
       color: "#fff",
-      fontSize: "12px",
+      fontSize: "11px",
       fontFamily: "sans-serif",
-      lineHeight: "1.5",
+      lineHeight: "1.25",
+      textAlign: "right",
+      whiteSpace: "pre-line",
+      pointerEvents: "none",
     })
 
-    badgeGroup.append(badge, statusRow, metaPanel)
-    mask.append(badgeGroup)
+    mask.append(badge, metaPanel)
     card.appendChild(mask)
 
     const renderState = (status: FeedCardStatus) => {
@@ -413,27 +376,16 @@ export class DOMPatcher {
       mask.setAttribute("aria-pressed", status.selected ? "true" : "false")
       mask.style.boxShadow = status.selected ? "inset 0 0 0 2px rgba(64,150,255,0.75)" : "none"
 
-      const contentRunning = status.running && status.runningType === "content"
-      const coverRunning = status.running && status.runningType === "cover"
-      contentBadge.textContent = contentRunning ? "内容下载中" : status.failed ? "内容失败" : status.contentDownloaded ? "内容已下载" : "内容未下载"
-      applyFeedStatusStyle(contentBadge, contentRunning ? "running" : status.failed ? "failed" : status.contentDownloaded ? "downloaded" : "pending")
-      coverBadge.textContent = coverRunning ? "封面下载中" : status.coverFailed ? "封面失败" : status.coverDownloaded ? "封面已下载" : "封面未下载"
-      applyFeedStatusStyle(coverBadge, coverRunning ? "running" : status.coverFailed ? "failed" : status.coverDownloaded ? "downloaded" : "pending")
+      const content = renderFeedStatus(contentBadge, "内容", status.running && status.runningType === "content", status.failed, status.contentDownloaded)
+      const cover = renderFeedStatus(coverBadge, "封面", status.running && status.runningType === "cover", status.coverFailed, status.coverDownloaded)
+      const label = `切换作品选择，${content}，${cover}`
+      mask.setAttribute("aria-label", label)
+      mask.title = label
 
       const media = this.profilePageHandler.dataService.feedMediaCache.get(awemeId)
-      const lines = media ? getFeedMetaLines(media) : []
-      metaPanel.replaceChildren()
-      if (lines.length) {
-        metaPanel.style.display = "flex"
-        lines.forEach((line) => {
-          const row = document.createElement("span")
-          row.style.whiteSpace = "nowrap"
-          row.textContent = line
-          metaPanel.append(row)
-        })
-      } else {
-        metaPanel.style.display = "none"
-      }
+      const meta = getFeedMetaText(media)
+      metaPanel.hidden = !meta
+      if (metaPanel.textContent !== meta) metaPanel.textContent = meta
     }
 
     const toggle = (ev: Event) => {
