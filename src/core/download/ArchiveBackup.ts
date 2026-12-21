@@ -5,7 +5,7 @@ const BACKUP = "backup"
 const BACKUP_LOCK = "dy-dl-local-archive-backup"
 const JSON_TYPE = "application/json"
 
-function savePicker() {
+export function archiveSavePicker() {
   const page = typeof unsafeWindow === "undefined" ? window : unsafeWindow
   return (
     page as Window & {
@@ -15,7 +15,7 @@ function savePicker() {
 }
 
 export function canChooseArchiveBackup() {
-  return Boolean(savePicker() && navigator.locks)
+  return Boolean(archiveSavePicker() && navigator.locks)
 }
 
 async function saveBackup(handle: FileSystemFileHandle) {
@@ -31,7 +31,7 @@ async function saveBackup(handle: FileSystemFileHandle) {
 }
 
 export async function chooseArchiveBackup(): Promise<string> {
-  const picker = savePicker()
+  const picker = archiveSavePicker()
   if (!picker || !canChooseArchiveBackup()) throw new Error("当前浏览器不支持选择自动备份文件。")
   const handle = await picker({ suggestedName: "douyin-local-archive.json", types: [{ description: "JSON", accept: { [JSON_TYPE]: [".json"] } }] })
   return navigator.locks.request(BACKUP_LOCK, async () => {

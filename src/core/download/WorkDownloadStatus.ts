@@ -33,24 +33,20 @@ export async function readWorkDownloadStatuses(mediaById: ReadonlyMap<string, Me
     const { records = [], browserContent, browserCover } = archiveById.get(workId) ?? {}
     const expected = contentParts(media).map(partKey)
     const isAlbum = Array.isArray(media.images) && media.images.length > 0
-    const byDirectory = new Map<string, Set<string>>()
+    const saved = new Set<string>()
     let cover = Boolean(browserCover) || legacy.cover.has(workId)
     for (const record of records) {
       if (record.kind === "cover") {
         cover = true
         continue
       }
-      const saved = byDirectory.get(record.directoryId) ?? new Set<string>()
       saved.add(partKey(record))
-      byDirectory.set(record.directoryId, saved)
     }
     // 旧图集记录也可能来自只下载成功一部分的旧批次。
     const knownContent = isAlbum || Boolean(media.video)
     const content =
       knownContent &&
-      (browserContent === expected.join(",") ||
-        [...byDirectory.values()].some((saved) => expected.every((part) => saved.has(part))) ||
-        (!isAlbum && legacy.content.has(workId)))
+      (browserContent === expected.join(",") || expected.every((part) => saved.has(part)) || (!isAlbum && legacy.content.has(workId)))
     statuses.set(workId, { content, cover })
   }
   return statuses

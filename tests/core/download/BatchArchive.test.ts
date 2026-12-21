@@ -185,7 +185,7 @@ describe("batch archive", () => {
     expect(run).not.toHaveBeenCalled()
     expect(handler.downloading).toBe(false)
     await manager.startJob()
-    expect(run).toHaveBeenCalledExactlyOnceWith(undefined)
+    expect(run).toHaveBeenCalledExactlyOnceWith({ archive: undefined, lookup: undefined })
     expect(confirm).toHaveBeenCalledTimes(2)
 
     destinationBatch.mockRejectedValue(new Error(DIRECTORY_PERMISSION_ERROR))
@@ -323,6 +323,10 @@ describe("batch archive", () => {
     const json = (files: unknown[]) => JSON.stringify({ format: "dy-dl-local-archive", version: 1, files })
     expect(parseArchiveJSON(json([{ ...records[0], extra: "ignored" }]))).toEqual(records)
     expect(() => parseArchiveJSON(json([{ ...records[0], filename: "../outside" }]))).toThrow("无效记录")
+    const legacy = { ...records[0], filename: "作者__正文_1.png", relativeDirectory: ["旧档", "作者__别名"] }
+    expect(parseArchiveJSON(json([legacy]))).toEqual([legacy])
+    expect(() => parseArchiveJSON(json([{ ...legacy, relativeDirectory: ["旧档", ".."] }]))).toThrow("无效记录")
+    expect(() => parseArchiveJSON(json([{ ...legacy, relativeDirectory: ["D:"] }]))).toThrow("无效记录")
     expect(() => parseArchiveJSON(json([{ ...records[0], workId: 1 }]))).toThrow("无效记录")
   })
 

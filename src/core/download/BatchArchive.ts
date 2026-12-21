@@ -1,28 +1,31 @@
 import { normalizeFilename } from "../../utils/string"
 import { Emitter } from "../Emitter"
-import { archiveHistory, type ArchiveDirectory, type ArchiveHistory, type ArchiveMedia } from "./ArchiveHistory"
+import { archiveHistory, type ArchiveDirectory, type ArchiveHistory, type ArchiveMedia, type ArchiveRecord } from "./ArchiveHistory"
 import { archivePath } from "./ArchivePathTemplate"
 
 export type ArchiveSink = (blob: Blob, filename: string) => Promise<void>
 
 interface WritablePermission {
-  queryPermission(options: { mode: "readwrite" }): Promise<PermissionState>
-  requestPermission(options: { mode: "readwrite" }): Promise<PermissionState>
+  queryPermission(options: { mode: "read" | "readwrite" }): Promise<PermissionState>
+  requestPermission(options: { mode: "read" | "readwrite" }): Promise<PermissionState>
 }
 
 const DESTINATION_KEY = "default-destination"
 const DESTINATION_CHANNEL = "dy-dl-archive-destination"
 const LOCK = "dy-dl-local-archive"
+const READ = { mode: "read" } as const
 const READ_WRITE = { mode: "readwrite" } as const
 
 export const DIRECTORY_PERMISSION_ERROR = "保存目录没有写入权限，请重新授权或选择目录。"
+export const REFERENCE_PERMISSION_ERROR = "旧存档目录无法读取，请在「本地保存目录」中重新授权或选择目录。"
 export class ArchiveSettingsUnavailable extends Error {}
+class ArchiveReferenceUnavailable extends Error {}
 
 function directoryPicker() {
   const page = typeof unsafeWindow === "undefined" ? window : unsafeWindow
   return (
     page as Window & {
-      showDirectoryPicker?: (options: { mode: "readwrite"; startIn?: FileSystemDirectoryHandle }) => Promise<FileSystemDirectoryHandle>
+      showDirectoryPicker?: (options: { mode: "read" | "readwrite"; startIn?: FileSystemDirectoryHandle }) => Promise<FileSystemDirectoryHandle>
     }
   ).showDirectoryPicker?.bind(page)
 }
@@ -36,6 +39,7 @@ function errorName(error: unknown): string | undefined {
 }
 
 export function archiveWriteError(error: unknown): string {
+  if (error instanceof ArchiveReferenceUnavailable) return error.message
   switch (errorName(error)) {
     case "NotAllowedError":
     case "SecurityError":
@@ -116,6 +120,97 @@ async function registerDirectory(handle: FileSystemDirectoryHandle, label: strin
   return directory
 }
 
+async function handleMatches(directory: FileSystemDirectoryHandle, record: ArchiveRecord) {
+  const file = await fileHandle(directory, record.filename)
+  return Boolean(file && file !== "directory" && (await matches(file, record.bytes, record.sha256)))
+}
+
+export class ArchiveLookup {
+  private folders = new Map<string, Promise<FileSystemDirectoryHandle>>()
+  private referenceFiles?: Promise<Map<string, FileSystemDirectoryHandle[]>>
+
+  constructor(
+    private readonly history: ArchiveHistory,
+    readonly reference?: FileSystemDirectoryHandle,
+  ) {}
+
+  private folder(path: string[]) {
+    const key = path.join("/")
+    let folder = this.folders.get(key)
+    if (!folder) {
+      folder = (async () => {
+        let directory = this.reference!
+        for (const name of path) directory = await directory.getDirectoryHandle(name)
+        return directory
+      })().catch((error) => {
+        this.folders.delete(key)
+        throw error
+      })
+      this.folders.set(key, folder)
+    }
+    return folder
+  }
+
+  private async scanReference(root: FileSystemDirectoryHandle) {
+    const files = new Map<string, FileSystemDirectoryHandle[]>()
+    const folders = [root]
+    for (const folder of folders) {
+      try {
+        for await (const entry of folder.values()) {
+          if (entry.kind === "directory") {
+            folders.push(entry as FileSystemDirectoryHandle)
+          } else {
+            const locations = files.get(entry.name)
+            if (locations) locations.push(folder)
+            else files.set(entry.name, [folder])
+          }
+        }
+      } catch (error) {
+        if (folder === root || errorName(error) !== "NotFoundError") throw new ArchiveReferenceUnavailable(REFERENCE_PERMISSION_ERROR)
+      }
+    }
+    return files
+  }
+
+  async hasFile(media: ArchiveMedia, destination?: ArchiveDirectory, digest?: string): Promise<boolean> {
+    const records = await this.history.forMedia(media)
+    for (const { relativeDirectory, ...record } of records) {
+      if (digest && record.sha256 !== digest) continue
+      if (destination && (await handleMatches(destination.handle, record))) {
+        if (record.directoryId !== destination.id) await this.history.record({ ...record, directoryId: destination.id })
+        return true
+      }
+      if (this.reference && relativeDirectory) {
+        try {
+          if (await handleMatches(await this.folder(relativeDirectory), record)) return true
+        } catch (error) {
+          if (errorName(error) !== "NotFoundError" && errorName(error) !== "TypeMismatchError") throw new ArchiveReferenceUnavailable(REFERENCE_PERMISSION_ERROR)
+        }
+      }
+      if (record.directoryId === destination?.id) continue
+      const registered = await this.history.directory(record.directoryId)
+      if (!registered || (await writablePermission(registered.handle).queryPermission(READ).catch(() => "denied")) !== "granted") continue
+      try {
+        if (await handleMatches(registered.handle, record)) return true
+      } catch (error) {
+        if (errorName(error) !== "NotAllowedError" && errorName(error) !== "SecurityError") throw error
+      }
+    }
+    if (this.reference && records.length) {
+      // 旧档重新整理过时，按原文件名查找，再验证大小和 SHA-256。
+      this.referenceFiles ??= this.scanReference(this.reference)
+      const files = await this.referenceFiles
+      for (const record of records) {
+        if (digest && record.sha256 !== digest) continue
+        for (const folder of files.get(record.filename) ?? []) {
+          if (await handleMatches(folder, record)) return true
+        }
+      }
+    }
+    return false
+  }
+}
+
 export class ArchiveBatch {
   private savedThisBatch = new Set<string>()
   private folderBatches = new Map<string, Promise<ArchiveBatch>>()
@@ -125,6 +220,7 @@ export class ArchiveBatch {
     readonly force: boolean,
     private readonly history: ArchiveHistory = archiveHistory,
     readonly template = "",
+    readonly lookup = new ArchiveLookup(history),
   ) {}
 
   async forMedia(media: Parameters<typeof archivePath>[1]): Promise<ArchiveBatch> {
@@ -139,7 +235,7 @@ export class ArchiveBatch {
         let handle = this.directory.handle
         for (const name of path) handle = await handle.getDirectoryHandle(name, { create: true })
         const directory = await registerDirectory(handle, [this.directory.label, ...path].join(" / "), this.history)
-        return new ArchiveBatch(directory, this.force, this.history)
+        return new ArchiveBatch(directory, this.force, this.history, "", this.lookup)
       })
       .catch((error) => {
         this.folderBatches.delete(key)
@@ -151,16 +247,8 @@ export class ArchiveBatch {
 
   async hasFile(media: ArchiveMedia): Promise<boolean> {
     if (this.force && !this.savedThisBatch.has(this.mediaKey(media))) return false
-    const { handle, id: directoryId } = this.directory
-    await ensureWritable(handle)
-    const records = await this.history.forMedia(media)
-    for (const record of records) {
-      const file = await fileHandle(handle, record.filename)
-      if (!file || file === "directory" || !(await matches(file, record.bytes, record.sha256))) continue
-      if (record.directoryId !== directoryId) await this.history.record({ ...record, directoryId })
-      return true
-    }
-    return false
+    await ensureWritable(this.directory.handle)
+    return this.lookup.hasFile(media, this.directory)
   }
 
   async save(media: ArchiveMedia, blob: Blob, filename: string): Promise<void> {
@@ -171,6 +259,7 @@ export class ArchiveBatch {
       await ensureWritable(handle)
       const bytes = blob.size
       const sha256 = await fingerprint(blob)
+      if (!this.force && (await this.lookup.hasFile(media, this.directory, sha256))) return
       let name = requestedName
       for (let number = 2; ; number++) {
         const existing = await fileHandle(handle, name)
@@ -204,6 +293,7 @@ export interface ArchiveDestinationSettings {
   enabled: boolean
   template: string
   root?: ArchiveDirectory
+  reference?: FileSystemDirectoryHandle
 }
 
 export class BatchDestination extends Emitter<{ changed: []; saved: [] }> {
@@ -226,10 +316,10 @@ export class BatchDestination extends Emitter<{ changed: []; saved: [] }> {
   }
 
   async read(): Promise<ArchiveDestinationSettings> {
-    const saved = await this.history.setting<{ enabled: boolean; template: string; rootId?: string }>(DESTINATION_KEY)
+    const saved = await this.history.setting<{ enabled: boolean; template: string; rootId?: string; reference?: FileSystemDirectoryHandle }>(DESTINATION_KEY)
     const rootId = saved?.rootId || (await this.history.setting<string>("root"))
     const root = rootId ? await this.history.directory(rootId) : undefined
-    return { enabled: saved?.enabled ?? false, template: saved?.template ?? "", root }
+    return { enabled: saved?.enabled ?? false, template: saved?.template ?? "", root, reference: saved?.reference }
   }
 
   async chooseRoot(previous?: ArchiveDirectory): Promise<ArchiveDirectory | undefined> {
@@ -252,10 +342,29 @@ export class BatchDestination extends Emitter<{ changed: []; saved: [] }> {
     return true
   }
 
-  async save({ enabled, template, root }: ArchiveDestinationSettings) {
+  async chooseReference(previous?: FileSystemDirectoryHandle) {
+    const picker = directoryPicker()
+    if (!picker) throw new ArchiveReferenceUnavailable(REFERENCE_PERMISSION_ERROR)
+    try {
+      return await picker({ mode: "read", startIn: previous })
+    } catch (error) {
+      if (errorName(error) === "AbortError") return
+      throw new ArchiveReferenceUnavailable(REFERENCE_PERMISSION_ERROR)
+    }
+  }
+
+  async authorizeReference(reference: FileSystemDirectoryHandle) {
+    try {
+      return (await writablePermission(reference).requestPermission(READ)) === "granted"
+    } catch {
+      throw new ArchiveReferenceUnavailable(REFERENCE_PERMISSION_ERROR)
+    }
+  }
+
+  async save({ enabled, template, root, reference }: ArchiveDestinationSettings) {
     if (enabled && !root) throw new Error("请先选择并授权保存根目录。")
     archivePath(template)
-    await this.history.saveSetting(DESTINATION_KEY, { enabled, template: template.trim(), rootId: root?.id })
+    await this.history.saveSetting(DESTINATION_KEY, { enabled, template: template.trim(), rootId: root?.id, reference })
     this.channel?.postMessage("saved")
     this.destinationSaved()
   }
@@ -266,10 +375,23 @@ export class BatchDestination extends Emitter<{ changed: []; saved: [] }> {
     this.emit("changed")
   }
 
+  async lookup(reference: FileSystemDirectoryHandle | undefined, force = false) {
+    if (reference && !force) {
+      const granted = await writablePermission(reference).queryPermission(READ).catch(() => "denied")
+      if (granted !== "granted") throw new ArchiveReferenceUnavailable(REFERENCE_PERMISSION_ERROR)
+    }
+    return new ArchiveLookup(this.history, reference)
+  }
+
+  async ordinaryLookup() {
+    const settings = await this.read().catch(() => undefined)
+    return settings?.reference ? this.lookup(settings.reference) : undefined
+  }
+
   async batch(force: boolean): Promise<ArchiveBatch | undefined> {
     const settings = await this.read().catch(() => undefined)
     if (!settings) throw new ArchiveSettingsUnavailable("无法读取本地保存目录设置。")
-    const { enabled, template, root } = settings
+    const { enabled, template, root, reference } = settings
     if (!enabled) return
     const problem = !this.supported ? "当前浏览器不支持本地保存目录。" : !root ? "无法找到已配置的根目录。" : await ensureWritable(root.handle).then(() => "", archiveWriteError)
     if (problem || !root) {
@@ -279,7 +401,7 @@ export class BatchDestination extends Emitter<{ changed: []; saved: [] }> {
     }
     this.message = ""
     this.emit("changed")
-    return new ArchiveBatch(root, force, this.history, template)
+    return new ArchiveBatch(root, force, this.history, template, await this.lookup(reference, force))
   }
 }
 
