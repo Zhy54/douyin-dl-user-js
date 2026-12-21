@@ -5,7 +5,7 @@ import { DownloadHistory } from "../core/download/DownloadHistory"
 import { ArchiveSettingsUnavailable, archiveWriteError, batchDestination, type ArchiveBatch, type ArchiveLookup } from "../core/download/BatchArchive"
 import { registerDownloadedAuthor } from "../core/download/AuthorRegister"
 import { backupArchiveAfterBatch } from "../core/download/ArchiveBackup"
-import { archiveHistory, contentParts, partKey, validWorkId, type ArchiveMedia } from "../core/download/ArchiveHistory"
+import { archiveHistory, contentParts, partKey, validWorkId, type ArchiveMedia, type ContentSelection } from "../core/download/ArchiveHistory"
 import { ArchivePathError } from "../core/download/ArchivePathTemplate"
 import { Modal } from "../ui/modals/Modal"
 import { createToast } from "../utils/dom"
@@ -296,9 +296,10 @@ export class MediaHandler {
       addHistory?: boolean
       archive?: ArchiveBatch
       lookup?: ArchiveLookup
+      contentSelection?: ContentSelection
     } = {},
   ) {
-    const { toastTarget = null, toast = null, toastPrefix = "", alertOnFail = true, addHistory = true, archive, lookup } = options
+    const { toastTarget = null, toast = null, toastPrefix = "", alertOnFail = true, addHistory = true, archive, lookup, contentSelection = "all" } = options
     if (!media) {
       if (alertOnFail) alert("[dy-dl]无当前媒体信息")
       return { ok: false, reason: "missing_media" }
@@ -308,7 +309,10 @@ export class MediaHandler {
     // 判断是否为图集
     const isAlbum = Array.isArray(images) && images.length > 0
     const parts = contentParts(media)
-    const total = isAlbum ? images.length : 1
+    const requested = parts.filter(({ kind }) => contentSelection === "all" || kind === contentSelection)
+    const total = requested.length
+    if (!total) return { ok: false, reason: "no_matching_content", message: "没有符合所选类型的内容。" }
+    const entireWork = total === parts.length
     const scopedToast = toast || createToast(toastTarget, 5000)
     const toastUpdate = (msg: string, dur = 5000) => {
       const p = toastPrefix ? toastPrefix + " " + msg : msg
@@ -322,14 +326,13 @@ export class MediaHandler {
       let savedCount = 0
       let verifiedLocal = false
       let lastError = ""
-      for (let idx = 0; idx < images.length; idx++) {
-        toastUpdate("下载图集 (" + (idx + 1) + "/" + total + ")")
-        const item = images[idx]
-        const fn = filename_base + "_" + (idx + 1)
-        const { kind } = parts[idx]
+      for (const [position, { kind, index }] of requested.entries()) {
+        toastUpdate("下载图集 (" + (position + 1) + "/" + total + ")")
+        const item = images[index - 1]
+        const fn = filename_base + "_" + index
         const imageUrls = item.urlList?.filter(Boolean)
         const urls = item.video ? this._get_video_urls(item.video) : imageUrls?.length ? imageUrls : item.downloadUrlList?.filter(Boolean) || []
-        const dl = await this._download_part(media, kind, idx + 1, urls, fn, { archive, lookup, alertOnFail })
+        const dl = await this._download_part(media, kind, index, urls, fn, { archive, lookup, alertOnFail })
         if (dl.ok) {
           downloadedCount++
           if (!dl.reused) savedCount++
@@ -346,8 +349,8 @@ export class MediaHandler {
         if (alertOnFail && downloadedCount === 0) alert("[dy-dl]图集下载失败")
         return { ok: false, reason: "download_failed", message }
       }
-      if (!archive && savedCount === total) await archiveHistory.recordBrowserDownload(media.awemeId, "content", parts.map(partKey).join(","))
-      toastUpdate(savedCount === 0 ? "已核验整个图集" : downloadedCount > savedCount ? `已跳过 ${downloadedCount - savedCount} 项，补齐 ${savedCount} 项` : "图集下载完成")
+      if (!archive && entireWork && savedCount === total) await archiveHistory.recordBrowserDownload(media.awemeId, "content", parts.map(partKey).join(","))
+      toastUpdate(!entireWork ? `已处理所选类型的 ${total} 项` : savedCount === 0 ? "已核验整个图集" : downloadedCount > savedCount ? `已跳过 ${downloadedCount - savedCount} 项，补齐 ${savedCount} 项` : "图集下载完成")
       return { ok: true }
     }
 

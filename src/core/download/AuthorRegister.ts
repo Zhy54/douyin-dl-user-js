@@ -1,6 +1,6 @@
 import { archiveSavePicker } from "./ArchiveBackup"
 import { archiveHistory, validWorkId } from "./ArchiveHistory"
-import { authorHome, AUTHOR_KEY_PREFIX, validSecUid, type RegisteredAuthor } from "./AuthorRegisterData"
+import { authorHome, validSecUid, type RegisteredAuthor } from "./AuthorRegisterData"
 import { writablePermission, writeArchiveFile } from "./BatchArchive"
 
 const MARKDOWN_KEY = "author-register-markdown"
@@ -52,8 +52,7 @@ export async function observeVisitedAuthor(mediaList: any[]) {
     const signature = JSON.stringify([secUid, observed.nickname, observed.douyinId, workIds])
     if (signature === lastProfile) return
     lastProfile = signature
-    const prior = await archiveHistory.setting<RegisteredAuthor>(AUTHOR_KEY_PREFIX + secUid)
-    const recorded = !prior && (await archiveHistory.forWorks(workIds)).some((entry) => entry.records.length > 0)
+    const recorded = await archiveHistory.associateAuthor(secUid, workIds)
     if (await archiveHistory.observeAuthor(secUid, observed, recorded)) authorRegisterChanged()
   } catch (error) {
     lastProfile = ""
@@ -66,6 +65,7 @@ export async function registerDownloadedAuthor(media: any) {
     const author = media?.authorInfo
     const secUid = author?.secUid
     if (!validSecUid(secUid)) return
+    if (validWorkId(media.awemeId)) await archiveHistory.associateAuthor(secUid, [media.awemeId])
     const isAuthorProfile = typeof location !== "undefined" && location.pathname.replace(/\/$/, "") === "/user/" + secUid
     if (await archiveHistory.observeAuthor(secUid, observation(author, isAuthorProfile ? visibleDouyinId() : undefined), true)) authorRegisterChanged()
   } catch (error) {

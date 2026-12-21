@@ -129,6 +129,7 @@ const s = {
   }),
 }
 import type { ProfileDownloadManager, DownloadType } from "../handlers/profile/ProfileDownloadManager"
+import type { ContentSelection } from "../core/download/ArchiveHistory"
 import type { ProfileDataService } from "../handlers/profile/ProfileDataService"
 
 const PANEL_OPEN_KEY = "__douyin-dl-profile-panel-open__"
@@ -177,7 +178,7 @@ export const FloatingPanelApp = ({
   if (!dataService.isProfilePage()) return null
   const progressType = snap.downloadType
   const progressCount = Object.values(snap.itemStatuses || {}).filter((status) => status === "success").length
-  const progressTotal = Math.max(snap.counts.selected, 1)
+  const progressTotal = Math.max(Object.keys(snap.itemStatuses).length, 1)
   const progressPercent = Math.min(100, Math.round((progressCount / progressTotal) * 100))
   const { from, to } = snap.publicationRange
   const hasDateRange = Boolean(from || to)
@@ -233,6 +234,11 @@ export const FloatingPanelApp = ({
           </div>
           <BatchDestinationControls manager={downloadManager} />
           <div className={s.btnGroup}>
+            <select className={s.select} aria-label="下载媒体类型" value={snap.contentSelection} disabled={snap.jobRunning} onChange={(event) => downloadManager.setContentSelection(event.currentTarget.value as ContentSelection)}>
+              <option value="all">图片和视频</option>
+              <option value="image">只下载图片</option>
+              <option value="video">只下载视频</option>
+            </select>
             <select className={s.select} value={concurrency} disabled={snap.jobRunning} onChange={(e) => setConcurrency(Number((e.target as HTMLSelectElement).value))}>
               {[1, 2, 3, 4, 5].map((n) => (
                 <option key={n} value={n}>

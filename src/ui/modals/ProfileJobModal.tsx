@@ -3,6 +3,7 @@ import { useState, useEffect, useCallback, useMemo, useRef } from "preact/hooks"
 import { createCSS } from "../../utils/css-in-js"
 import { theme } from "../../utils/theme"
 import type { DownloadType, JobLogEntry, ProfileDownloadManager } from "../../handlers/profile/ProfileDownloadManager"
+import type { ContentSelection } from "../../core/download/ArchiveHistory"
 import { MediaHandler } from "../../handlers/MediaHandler"
 import { getBestCoverUrl } from "@/handlers/douyin/getBestCoverUrl"
 import { BatchDestinationControls } from "../BatchDestinationControls"
@@ -579,7 +580,7 @@ export const ProfileJobModalApp = ({ downloadManager, onClose }: { downloadManag
   const isJobView = snap.jobRunning || snap.jobStatus === "running" || snap.jobStatus === "paused" || snap.jobStatus === "completed"
   const downloadType = snap.downloadType
   const progressCount = Object.values(snap.itemStatuses || {}).filter((status) => status === "success").length
-  const progressTotal = Math.max(snap.counts.selected, 1)
+  const progressTotal = Math.max(Object.keys(snap.itemStatuses).length, 1)
   const failedSections = [
     { title: "内容失败详情", count: snap.counts.failed, items: downloadManager.jobState?.failedItems },
     { title: "封面失败详情", count: snap.counts.coverFailed, items: downloadManager.jobState?.coverFailedItems },
@@ -794,6 +795,11 @@ export const ProfileJobModalApp = ({ downloadManager, onClose }: { downloadManag
               <button className={s.btn} onClick={() => handleSelectAll(!isFilteredAllSelected)} disabled={filteredList.length === 0}>
                 {isFilteredAllSelected ? "取消全选" : hasDateRange ? "选中筛选结果" : "全选"}
               </button>
+              <select className={s.typeFilterSelect} aria-label="下载媒体类型" value={snap.contentSelection} disabled={snap.jobRunning} onChange={(event) => downloadManager.setContentSelection(event.currentTarget.value as ContentSelection)}>
+                <option value="all">图片和视频</option>
+                <option value="image">只下载图片</option>
+                <option value="video">只下载视频</option>
+              </select>
               <select className={s.typeFilterSelect} value={concurrency} onChange={(e) => updateConcurrency(Number((e.target as HTMLSelectElement).value))}>
                 {[1, 2, 3, 4, 5].map((n) => (
                   <option key={n} value={n}>

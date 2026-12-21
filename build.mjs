@@ -5,14 +5,14 @@ const args = process.argv.slice(2)
 const isWatch = args.includes("--watch")
 const isMinify = args.includes("--minify")
 
-const forkVersion = "1.5.15.11"
+const forkVersion = "1.5.15.12"
 const forkUpdateUrl = "https://github.com/Zhy54/douyin-dl-user-js/releases/latest/download/douyin-local-archive.user.js"
 
 const USERSCRIPT_HEADER = `// ==UserScript==
 // @name            抖音下载（本地归档测试版）
 // @namespace       https://github.com/Zhy54/douyin-dl-user-js
 // @version         ${forkVersion}
-// @description     抖音下载个人 fork 的本地归档测试版本 · 1.5.15.11 Beta 1
+// @description     抖音下载个人 fork 的本地归档版本
 // @author          Zhy54
 // @match           https://*.douyin.com/*
 // @icon            https://www.google.com/s2/favicons?sz=64&domain=douyin.com

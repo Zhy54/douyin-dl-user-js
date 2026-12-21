@@ -21,7 +21,7 @@ export const REFERENCE_PERMISSION_ERROR = "旧存档目录无法读取，请在�
 export class ArchiveSettingsUnavailable extends Error {}
 class ArchiveReferenceUnavailable extends Error {}
 
-function directoryPicker() {
+export function directoryPicker() {
   const page = typeof unsafeWindow === "undefined" ? window : unsafeWindow
   return (
     page as Window & {

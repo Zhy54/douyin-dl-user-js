@@ -1,11 +1,13 @@
 import type { MediaLite } from "../../types/lite"
-import { AUTHOR_KEY_PREFIX, mergeAuthorHistory, parseRegisteredAuthors, type AuthorObservation, type RegisteredAuthor } from "./AuthorRegisterData"
+import { AUTHOR_KEY_PREFIX, mergeAuthorHistory, parseRegisteredAuthors, validSecUid, type AuthorObservation, type RegisteredAuthor } from "./AuthorRegisterData"
 
 export interface ArchiveMedia {
   workId: string
   kind: "image" | "video" | "cover"
   index: number
 }
+
+export type ContentSelection = "all" | "image" | "video"
 
 export function contentParts(media: MediaLite): Array<Pick<ArchiveMedia, "kind" | "index">> {
   return Array.isArray(media.images) && media.images.length
@@ -26,6 +28,12 @@ export interface ArchiveRecord extends ArchiveMedia {
   sha256: string
   savedAt: number
   relativeDirectory?: string[]
+  authorSecUid?: string
+}
+
+export interface ArchiveSnapshot {
+  files: ArchiveRecord[]
+  authors: RegisteredAuthor[]
 }
 
 export interface ArchiveDirectory {
@@ -72,7 +80,7 @@ function validArchiveName(value: unknown): value is string {
 
 function parseRecord(value: unknown): ArchiveRecord {
   if (!value || typeof value !== "object") throw new Error("历史文件包含无效记录")
-  const { workId, kind, index, directoryId, filename, bytes, sha256, savedAt, relativeDirectory } = value as Partial<ArchiveRecord>
+  const { workId, kind, index, directoryId, filename, bytes, sha256, savedAt, relativeDirectory, authorSecUid } = value as Partial<ArchiveRecord>
   if (
     !validWorkId(workId) ||
     (kind !== "image" && kind !== "video" && kind !== "cover") ||
@@ -81,6 +89,7 @@ function parseRecord(value: unknown): ArchiveRecord {
     !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(directoryId) ||
     !validArchiveName(filename) ||
     (relativeDirectory !== undefined && (!Array.isArray(relativeDirectory) || !relativeDirectory.every(validArchiveName))) ||
+    (authorSecUid !== undefined && !validSecUid(authorSecUid)) ||
     !positiveInteger(bytes) ||
     typeof sha256 !== "string" ||
     !/^[a-f0-9]{64}$/.test(sha256) ||
@@ -89,7 +98,7 @@ function parseRecord(value: unknown): ArchiveRecord {
   ) {
     throw new Error("历史文件包含无效记录")
   }
-  return { workId, kind, index, directoryId, filename, bytes, sha256, savedAt, ...(relativeDirectory && { relativeDirectory }) }
+  return { workId, kind, index, directoryId, filename, bytes, sha256, savedAt, ...(relativeDirectory && { relativeDirectory }), ...(authorSecUid && { authorSecUid }) }
 }
 
 function parseArchiveBackup(json: string) {
@@ -107,6 +116,19 @@ function parseArchiveBackup(json: string) {
 
 export function parseArchiveJSON(json: string): ArchiveRecord[] {
   return parseArchiveBackup(json).files
+}
+
+function recordKey(file: ArchiveRecord) {
+  return [file.workId, file.kind, file.index, file.directoryId, file.filename]
+}
+
+function mergeArchiveRecord(existing: ArchiveRecord | undefined, file: ArchiveRecord): ArchiveRecord {
+  const current = !existing || file.savedAt > existing.savedAt ? file : existing
+  const relativeDirectory = current.relativeDirectory ?? existing?.relativeDirectory ?? file.relativeDirectory
+  const authorSecUid = current.authorSecUid ?? existing?.authorSecUid ?? file.authorSecUid
+  return current.relativeDirectory === relativeDirectory && current.authorSecUid === authorSecUid
+    ? current
+    : { ...current, relativeDirectory, authorSecUid }
 }
 
 export class ArchiveHistory {
@@ -213,6 +235,27 @@ export class ArchiveHistory {
     return archiveRequest(db.transaction(HISTORY).objectStore(HISTORY).count())
   }
 
+  async associateAuthor(secUid: string, workIds: string[]): Promise<boolean> {
+    if (!validSecUid(secUid) || !workIds.length) return false
+    const db = await this.database()
+    const tx = db.transaction(HISTORY, "readwrite")
+    const files = tx.objectStore(HISTORY)
+    let found = false
+    for (const id of new Set(workIds.filter(validWorkId))) {
+      const request = files.openCursor(IDBKeyRange.bound([id], [id, []], false, true))
+      request.onsuccess = () => {
+        const cursor = request.result
+        if (!cursor) return
+        const record: ArchiveRecord = cursor.value
+        found = true
+        if (!record.authorSecUid) cursor.update({ ...record, authorSecUid: secUid })
+        cursor.continue()
+      }
+    }
+    await archiveCommit(tx)
+    return found
+  }
+
   async registeredAuthors(): Promise<RegisteredAuthor[]> {
     const db = await this.database()
     const range = IDBKeyRange.bound(AUTHOR_KEY_PREFIX, AUTHOR_KEY_PREFIX + "\uffff")
@@ -241,7 +284,7 @@ export class ArchiveHistory {
     return changed
   }
 
-  async exportJSON(): Promise<string> {
+  async snapshot(): Promise<ArchiveSnapshot> {
     const db = await this.database()
     const tx = db.transaction([HISTORY, SETTINGS])
     const authorRange = IDBKeyRange.bound(AUTHOR_KEY_PREFIX, AUTHOR_KEY_PREFIX + "\uffff")
@@ -249,26 +292,41 @@ export class ArchiveHistory {
       archiveRequest<ArchiveRecord[]>(tx.objectStore(HISTORY).getAll()),
       archiveRequest<RegisteredAuthor[]>(tx.objectStore(SETTINGS).getAll(authorRange)),
     ])
-    return JSON.stringify({ format: DB_NAME, version: 2, files: files.map(parseRecord), ...(authors.length && { authors }) })
+    return { files: files.map(parseRecord), authors }
   }
 
-  async importJSON(json: string): Promise<number> {
-    const { files, authors } = parseArchiveBackup(json)
+  async exportJSON(): Promise<string> {
+    const { files, authors } = await this.snapshot()
+    return JSON.stringify({ format: DB_NAME, version: 2, files, ...(authors.length && { authors }) })
+  }
+
+  async importJSON(json: string | string[]): Promise<number> {
+    const backups = (typeof json === "string" ? [json] : json).map(parseArchiveBackup)
+    const files = new Map<string, ArchiveRecord>()
+    const authors = new Map<string, RegisteredAuthor>()
+    for (const backup of backups) {
+      for (const file of backup.files) {
+        const key = JSON.stringify(recordKey(file))
+        files.set(key, mergeArchiveRecord(files.get(key), file))
+      }
+      for (const author of backup.authors) {
+        authors.set(author.secUid, { secUid: author.secUid, history: mergeAuthorHistory(authors.get(author.secUid)?.history ?? [], author.history) })
+      }
+    }
     const db = await this.database()
     const tx = db.transaction([HISTORY, SETTINGS], "readwrite")
     const store = tx.objectStore(HISTORY)
-    for (const file of files) {
-      const key = [file.workId, file.kind, file.index, file.directoryId, file.filename]
+    for (const file of files.values()) {
+      const key = recordKey(file)
       const request = store.get(key)
       request.onsuccess = () => {
         const existing: ArchiveRecord | undefined = request.result
-        if (!existing || file.savedAt > existing.savedAt || (file.relativeDirectory && !existing.relativeDirectory && file.savedAt === existing.savedAt)) {
-          store.put({ ...file, relativeDirectory: file.relativeDirectory ?? existing?.relativeDirectory })
-        }
+        const merged = mergeArchiveRecord(existing, file)
+        if (merged !== existing) store.put(merged)
       }
     }
     const settings = tx.objectStore(SETTINGS)
-    for (const author of authors) {
+    for (const author of authors.values()) {
       const key = AUTHOR_KEY_PREFIX + author.secUid
       const request = settings.get(key)
       request.onsuccess = () => {
@@ -277,7 +335,7 @@ export class ArchiveHistory {
       }
     }
     await archiveCommit(tx)
-    return files.length
+    return files.size
   }
 }
 
